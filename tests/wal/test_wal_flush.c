@@ -1,6 +1,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -8,6 +9,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "checksum.h"
@@ -72,6 +75,28 @@ static bool fresh_with_bg_writer(WalManager *wm)
 static bool fresh(WalManager *wm)
 {
     return fresh_with_bg_writer(wm) && wal_bg_writer_stop(wm) == MYDB_OK;
+}
+
+/* Forks for a test that ends in abort(). The child gets no core dump and
+ * its stderr goes to /dev/null. */
+static pid_t start_child(void)
+{
+    fflush(stdout);   /* else the child repeats buffered output */
+    pid_t pid = fork();
+    if (pid == 0) {
+        prctl(PR_SET_DUMPABLE, 0);
+        int null_fd = open("/dev/null", O_WRONLY);
+        if (null_fd >= 0) dup2(null_fd, STDERR_FILENO);
+    }
+    return pid;
+}
+
+/* Waits for the child; true if abort() ended it (SIGABRT). */
+static bool child_aborted(pid_t pid)
+{
+    int status;
+    if (pid < 0 || waitpid(pid, &status, 0) != pid) return false;
+    return WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT;
 }
 
 static void done(WalManager *wm)
@@ -349,7 +374,7 @@ static void test_write_splits_at_segment_end_inside_ring(void)
     done(&wm);
 }
 
-/* A failed pwrite leaves write_lsn, last_ctr_idx and the counters alone. */
+/* A failed pwrite aborts the process. */
 static void test_write_io_error(void)
 {
     printf("\n[test_write_io_error]\n");
@@ -359,15 +384,13 @@ static void test_write_io_error(void)
 
     copy_in(&wm, 0, 1000);
     reserve_to(&wm, 1000);
-    int fd = wm.pool.slots[wm.curr_slot].fd;
-    wm.pool.slots[wm.curr_slot].fd = -1;             /* every pwrite fails: EBADF */
-    CHECK(wal_flush_write_chunk(&wm, &r) == MYDB_ERR, "the pwrite fails: MYDB_ERR");
-    CHECK(atomic_load(&wm.write_lsn) == 0 && wm.last_ctr_idx == 0 && ctr(&wm, 0) == 512 && ctr(&wm, 1) == 488,
-          "nothing published: write_lsn 0, last_ctr_idx 0, counters as they were");
-
-    wm.pool.slots[wm.curr_slot].fd = fd;
-    CHECK(wal_flush_write_chunk(&wm, &r) == MYDB_OK && r.end_lsn == 1000 && disk_matches(&wm, wm.curr_slot, 0, 1000),
-          "with the file back, the same bytes are written by the next step");
+    pid_t pid = start_child();
+    if (pid == 0) {
+        wm.pool.slots[wm.curr_slot].fd = -1;         /* every pwrite fails: EBADF */
+        wal_flush_write_chunk(&wm, &r);
+        _exit(0);
+    }
+    CHECK(child_aborted(pid), "the pwrite fails: the process aborts");
 
     done(&wm);
 }
@@ -399,14 +422,27 @@ static void test_log_flush(void)
 
     copy_in(&wm, 3000, 3500);
     reserve_to(&wm, 3500);
-    int fd = wm.pool.slots[wm.curr_slot].fd;
-    wm.pool.slots[wm.curr_slot].fd = -1;
-    CHECK(wal_log_flush(&wm, 3500) == MYDB_ERR &&
-          atomic_load(&wm.flushed_lsn) == 3000 && atomic_load(&wm.write_lsn) == 3000,
-          "a failed write: MYDB_ERR, flushed_lsn and write_lsn stay at 3000");
-    wm.pool.slots[wm.curr_slot].fd = fd;
-    CHECK(wal_log_flush(&wm, 3500) == MYDB_OK && atomic_load(&wm.flushed_lsn) == 3500,
-          "both locks were released: the next commit writes and syncs 3500");
+    pid_t pid = start_child();
+    if (pid == 0) {
+        wm.pool.slots[wm.curr_slot].fd = -1;         /* every pwrite fails: EBADF */
+        wal_log_flush(&wm, 3500);
+        _exit(0);
+    }
+    CHECK(child_aborted(pid), "a failed write in a commit: the process aborts");
+    done(&wm);
+
+    /* A failed commit fdatasync: /dev/null takes the pwrite, but
+     * fdatasync on it fails (EINVAL). */
+    CHECK(fresh(&wm), "fresh log");
+    copy_in(&wm, 0, 1000);
+    reserve_to(&wm, 1000);
+    pid = start_child();
+    if (pid == 0) {
+        wm.pool.slots[wm.curr_slot].fd = open("/dev/null", O_WRONLY);
+        wal_log_flush(&wm, 1000);
+        _exit(0);
+    }
+    CHECK(child_aborted(pid), "a failed fdatasync in a commit: the process aborts");
     done(&wm);
 
     /* Across a segment's end: the rollover syncs the old segment inline,
@@ -422,25 +458,21 @@ static void test_log_flush(void)
           "a commit across the segment's end: segment 0 DONE, flushed_lsn 16 MB + 300");
     done(&wm);
 
-    /* A failed rollover fdatasync: the commit fails, flushed_lsn and
-     * write_lsn do not pass segment 0. /dev/null takes the pwrites and
-     * the DONE header, but fdatasync on it fails (EINVAL), so only the
-     * rollover's sync fails. */
+    /* A failed rollover fdatasync aborts the process. /dev/null takes the
+     * pwrites and the DONE header, but fdatasync on it fails (EINVAL), so
+     * only the rollover's sync fails. */
     CHECK(fresh(&wm), "fresh log");
     seg0 = wm.curr_slot;
     CHECK(advance_to(&wm, WAL_SEG_SIZE - 100), "written up to 100 bytes before segment 0's end");
-    int seg0_fd  = wm.pool.slots[seg0].fd;
-    int devnull  = open("/dev/null", O_WRONLY);
-    CHECK(devnull >= 0, "opened /dev/null");
-    wm.pool.slots[seg0].fd = devnull;
     copy_in(&wm, WAL_SEG_SIZE - 100, WAL_SEG_SIZE + 300);
     reserve_to(&wm, WAL_SEG_SIZE + 300);
-    CHECK(wal_log_flush(&wm, WAL_SEG_SIZE + 300) == MYDB_ERR &&
-          atomic_load(&wm.flushed_lsn) < WAL_SEG_SIZE &&
-          atomic_load(&wm.write_lsn) <= WAL_SEG_SIZE,
-          "segment 0's sync failed at the rollover: MYDB_ERR, flushed_lsn and write_lsn not past it");
-    wm.pool.slots[seg0].fd = seg0_fd;
-    close(devnull);
+    pid = start_child();
+    if (pid == 0) {
+        wm.pool.slots[seg0].fd = open("/dev/null", O_WRONLY);
+        wal_log_flush(&wm, WAL_SEG_SIZE + 300);
+        _exit(0);
+    }
+    CHECK(child_aborted(pid), "segment 0's sync fails at the rollover: the process aborts");
     done(&wm);
 }
 

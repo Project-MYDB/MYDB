@@ -56,9 +56,10 @@ void wal_flush_scan(const WalManager *wm, WalScanResult *out);
  *      commits that covers.
  * No fsync of the active segment.
  *
- * Returns MYDB_OK, also with nothing to write. On a failed write or
- * rollover fdatasync returns MYDB_ERR with write_lsn, last_ctr_idx and
- * the counters unchanged. */
+ * Returns MYDB_OK, also with nothing to write. A failed write or
+ * rollover fdatasync aborts the process. If marking the old segment DONE
+ * or claiming the next fails, returns MYDB_ERR with write_lsn,
+ * last_ctr_idx and the counters unchanged. */
 int wal_flush_write_chunk(WalManager *wm, WalScanResult *out);
 
 /* For the holder of write_lock: runs the write step until write_lsn >=
@@ -89,8 +90,9 @@ int wal_flush_space_wait(WalManager *wm, uint64_t target);
  * and releases it with flushed_lsn = that write_lsn: everything
  * written so far, so later commits ride along.
  *
- * Returns MYDB_ERR if a write, a rollover's fdatasync or its own failed;
- * flushed_lsn then stays as it was. */
+ * A failed write or fdatasync aborts the process. Returns MYDB_ERR if a
+ * rollover could not mark or claim a segment; flushed_lsn then stays as
+ * it was. */
 int wal_log_flush(WalManager *wm, uint64_t lsn);
 
 #endif /* WAL_FLUSH_H */

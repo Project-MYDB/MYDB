@@ -1,8 +1,12 @@
 #include "wal_flush.h"
 
 #include <assert.h>
+#include <errno.h>
 #include <sched.h>
 #include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <time.h>
 #include "cpu_relax.h"
 #include "wal_frame_state.h"
@@ -60,8 +64,13 @@ static int roll_over(WalManager *wm, uint64_t seg)
     if (wal_segment_pool_mark_done(&wm->pool, wm->curr_slot,
                                    seg << WAL_SEG_SHIFT, WAL_SEG_PAGES) != MYDB_OK)
         return MYDB_ERR;
-    if (wal_segment_pool_fdatasync_segment(&wm->pool, seg - 1) != MYDB_OK)
-        return MYDB_ERR;
+    /* A failed sync is fatal: a retry could report success for pages the
+     * kernel already dropped. */
+    if (wal_segment_pool_fdatasync_segment(&wm->pool, seg - 1) != MYDB_OK) {
+        fprintf(stderr, "mydb: WAL fdatasync of segment %llu failed: %s\n",
+                (unsigned long long)(seg - 1), strerror(errno));
+        abort();
+    }
 
     uint32_t slot;
     if (wal_segment_pool_claim_next(&wm->pool, &slot) != MYDB_OK) return MYDB_ERR;
@@ -97,8 +106,13 @@ int wal_flush_write_chunk(WalManager *wm, WalScanResult *out)
 
         if (wal_segment_pool_pwrite(&wm->pool, wm->curr_slot, pos,
                                     wm->ring_buf + (pos & (ring_bytes - 1)),
-                                    (size_t)(chunk_end - pos)) != MYDB_OK)
-            return MYDB_ERR;
+                                    (size_t)(chunk_end - pos)) != MYDB_OK) {
+            /* Fatal: after a rollover curr_slot is already past write_lsn's
+             * segment, so a retry by the next leader would roll back. */
+            fprintf(stderr, "mydb: WAL write at LSN %llu failed: %s\n",
+                    (unsigned long long)pos, strerror(errno));
+            abort();
+        }
         pos = chunk_end;
     }
 
@@ -217,8 +231,13 @@ int wal_log_flush(WalManager *wm, uint64_t lsn)
     /* Only the segment holding target's last byte: the segments before it
      * were synced by their rollover, before write_lsn passed them. */
     uint64_t seg = wal_lsn_segment(target - 1);
-    int rc = wal_segment_pool_fdatasync_segment(&wm->pool, seg);
+    /* A failed sync is fatal, as at the rollover. */
+    if (wal_segment_pool_fdatasync_segment(&wm->pool, seg) != MYDB_OK) {
+        fprintf(stderr, "mydb: WAL fdatasync of segment %llu failed: %s\n",
+                (unsigned long long)seg, strerror(errno));
+        abort();
+    }
 
-    wal_gcl_release(&wm->flush_lock, rc == MYDB_OK ? target : flushed);
-    return rc;
+    wal_gcl_release(&wm->flush_lock, target);
+    return MYDB_OK;
 }

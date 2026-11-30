@@ -1,9 +1,13 @@
 #include <dirent.h>
+#include <fcntl.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/prctl.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -184,33 +188,32 @@ static void test_interval_change(void)
     done(&wm);
 }
 
-/* A failed write step: the thread exits without retrying, stop reports
- * it, and nothing is published. */
-static void test_failed_write_stops_it(void)
+/* A failed write in the writer's step aborts the process. The writer is a
+ * thread, so the whole manager is set up inside the child. */
+static void test_failed_write_aborts(void)
 {
-    printf("\n[test_failed_write_stops_it]\n");
-    WalManager wm;
-    CHECK(fresh(&wm), "fresh log, the writer running");
+    printf("\n[test_failed_write_aborts]\n");
+    fflush(stdout);   /* else the child repeats buffered output */
+    pid_t pid = fork();
+    if (pid == 0) {
+        prctl(PR_SET_DUMPABLE, 0);                     /* no core dump */
+        int null_fd = open("/dev/null", O_WRONLY);     /* hide the message */
+        if (null_fd >= 0) dup2(null_fd, STDERR_FILENO);
 
-    /* Under write_lock, so the writer's step cannot be reading the fd. */
-    CHECK(wal_gcl_try_acquire(&wm.write_lock, 1) == WAL_GCL_ACQUIRED, "the test holds write_lock");
-    int fd = wm.pool.slots[wm.curr_slot].fd;
-    wm.pool.slots[wm.curr_slot].fd = -1;   /* every pwrite fails: EBADF */
-    copy_in(&wm, 0, 5000);
-    wal_gcl_release(&wm.write_lock, 0);
-
-    bool seen = false;
-    for (int i = 0; i < 2000 && !seen; i++) {
-        seen = atomic_load(&wm.bg_writer.io_error);
-        if (!seen) usleep(1000);
+        WalManager wm;
+        if (!fresh(&wm)) _exit(1);
+        /* Under write_lock, so the writer's step cannot be reading the fd. */
+        if (wal_gcl_try_acquire(&wm.write_lock, 1) != WAL_GCL_ACQUIRED) _exit(1);
+        wm.pool.slots[wm.curr_slot].fd = -1;           /* every pwrite fails: EBADF */
+        copy_in(&wm, 0, 5000);
+        wal_gcl_release(&wm.write_lock, 0);
+        sleep(2);                                      /* the writer aborts long before */
+        _exit(0);
     }
-    CHECK(seen, "the failed pwrite sets io_error");
-    CHECK(wal_bg_writer_stop(&wm) == MYDB_ERR, "stop reports the failure");
-    CHECK(atomic_load(&wm.write_lsn) == 0 && atomic_load(&wm.flushed_lsn) == 0,
-          "nothing was published: write_lsn and flushed_lsn still 0");
-
-    wm.pool.slots[wm.curr_slot].fd = fd;
-    CHECK(wal_manager_shutdown(&wm) == MYDB_OK, "shutdown after the stop has nothing left to report");
+    int status;
+    CHECK(pid > 0 && waitpid(pid, &status, 0) == pid &&
+          WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT,
+          "the writer's failed pwrite aborts the process");
     cleanup();
 }
 
@@ -221,7 +224,7 @@ int main(void)
     test_writes_without_commit();
     test_skips_while_leader_holds();
     test_interval_change();
-    test_failed_write_stops_it();
+    test_failed_write_aborts();
     printf("\n=== %d/%d passed ===\n", tests_passed, tests_run);
     return tests_passed == tests_run ? 0 : 1;
 }
