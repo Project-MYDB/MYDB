@@ -25,16 +25,26 @@ static int lru_find_victim(BufferPool *bp)
 
 /* ------------------------------------------------------------------ */
 /*  Find a frame that holds (table_id, page_no). Returns -1 on miss.  */
+/*  A hash lookup of a few slots, not a walk over every frame (T-017). */
 /* ------------------------------------------------------------------ */
 static int find_frame(BufferPool *bp, int table_id, uint32_t page_no)
 {
-    for (int i = 0; i < BUFFER_POOL_SIZE; i++) {
-        if (bp->keys[i].is_valid &&
-            bp->keys[i].table_id == table_id &&
-            bp->keys[i].page_no  == page_no)
-            return i;
-    }
-    return -1;
+    return bp_page_hash_find(&bp->bp_page_hash, table_id, page_no);   /* -1 on miss */
+}
+
+/*
+ * Make frame fi empty: drop its hash entry and clear its key. The page
+ * bytes stay until a later load overwrites them. The frame keeps its
+ * place in the LRU list; lru_find_victim() takes empty frames first.
+ */
+static void forget_frame(BufferPool *bp, int fi)
+{
+    BPFrameKey *k = &bp->keys[fi];
+    if (!k->is_valid) return;
+    bp_page_hash_remove(&bp->bp_page_hash, k->table_id, k->page_no);
+    memset(k, 0, sizeof(BPFrameKey));
+    bp->dm[fi] = NULL;
+    bp->num_valid--;
 }
 
 /* ------------------------------------------------------------------ */
@@ -52,13 +62,15 @@ void bp_init(BufferPool *bp)
     memset(bp->keys, 0, sizeof(bp->keys));
     memset(bp->dm,   0, sizeof(bp->dm));
     bp->num_valid = 0;
+    bp_page_hash_init(&bp->bp_page_hash);   /* no frame is valid, so no entries */
 
     /*
      * Initialise LRU list back to front: head N-1, N-2, ..., tail 0.
      * lru_find_victim() takes frames from the tail of this list, so new
-     * pages land in frame 0, 1, 2, ... in order. find_frame() also walks
-     * from frame 0, so a lookup only walks the frames in use instead of
-     * every empty frame first (T-014).
+     * pages land in frame 0, 1, 2, ... in order. This mattered when
+     * find_frame() walked from frame 0: a lookup then only walked the
+     * frames in use instead of every empty frame first (T-014). find_frame()
+     * is a hash lookup now (T-017); the fill order is kept, it costs nothing.
      */
     lru_list_init(&bp->lru);
     for (int f = 0; f < BUFFER_POOL_SIZE; f++)
@@ -97,6 +109,15 @@ uint8_t *bp_fetch_page(BufferPool *bp, DiskManager *dm,
             return NULL;
     }
 
+    /*
+     * Empty the frame before the read overwrites its bytes (T-037). If
+     * the read or the checksum fails below, the frame is left empty, not
+     * still keyed as the victim page with other bytes in it (a later hit
+     * would return wrong bytes, a later flush would write them over the
+     * victim on disk). The new key is set only after the load succeeds.
+     */
+    forget_frame(bp, victim);
+
     /* Load the requested page into this frame */
     if (disk_read_page(dm, page_no, bp->pages[victim]) != MYDB_OK)
         return NULL;
@@ -117,8 +138,10 @@ uint8_t *bp_fetch_page(BufferPool *bp, DiskManager *dm,
     k->is_dirty  = 0;
     k->is_valid  = 1;
     bp->dm[victim] = dm;
+    bp_page_hash_add(&bp->bp_page_hash, table_id, page_no, victim);
 
-    if (bp->num_valid < BUFFER_POOL_SIZE) bp->num_valid++;
+    /* the frame was emptied above, so this counts it once */
+    bp->num_valid++;
     lru_list_move_to_front(&bp->lru, victim);   /* promotes victim to MRU */
 
     return bp->pages[victim];
@@ -216,10 +239,9 @@ int bp_evict_table(BufferPool *bp, int table_id)
         if (bp->keys[i].pin_count > 0) return MYDB_ERR; /* still in use */
 
         /* Evict: just invalidate — caller must flush first.
-         * Only the key and DM pointer are cleared; the page bytes stay
-         * until a later load overwrites them. */
-        memset(&bp->keys[i], 0, sizeof(BPFrameKey));
-        bp->dm[i] = NULL;
+         * Only the key, DM pointer and hash entry are cleared; the page
+         * bytes stay until a later load overwrites them. */
+        forget_frame(bp, i);
     }
     return MYDB_OK;
 }

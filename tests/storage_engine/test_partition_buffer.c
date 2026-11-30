@@ -177,7 +177,7 @@ static void test_get_load_and_hit(void)
     CHECK(make_schema(0, 1) == MYDB_OK, "fixture schema created");
 
     PartitionBuffer *pb = (PartitionBuffer *)malloc(sizeof(PartitionBuffer));
-    StorageEngine   *se = (StorageEngine *)malloc(sizeof(StorageEngine));
+    StorageEngine   *se = (StorageEngine *)aligned_alloc(alignof(StorageEngine), sizeof(StorageEngine));
     pb_init(pb);
     storage_init(se);
     char path[512]; schema_path(0, path, sizeof(path));
@@ -203,7 +203,7 @@ static void test_outer_eviction_basic(void)
     for (int i = 0; i < 9; i++) CHECK(make_schema(i, 1) == MYDB_OK, "fixture schema created");
 
     PartitionBuffer *pb = (PartitionBuffer *)malloc(sizeof(PartitionBuffer));
-    StorageEngine   *se = (StorageEngine *)malloc(sizeof(StorageEngine));
+    StorageEngine   *se = (StorageEngine *)aligned_alloc(alignof(StorageEngine), sizeof(StorageEngine));
     pb_init(pb);
     storage_init(se);
 
@@ -247,7 +247,7 @@ static void test_outer_eviction_skips_pinned(void)
     for (int i = 0; i < 9; i++) CHECK(make_schema(i, 1) == MYDB_OK, "fixture schema created");
 
     PartitionBuffer *pb = (PartitionBuffer *)malloc(sizeof(PartitionBuffer));
-    StorageEngine   *se = (StorageEngine *)malloc(sizeof(StorageEngine));
+    StorageEngine   *se = (StorageEngine *)aligned_alloc(alignof(StorageEngine), sizeof(StorageEngine));
     pb_init(pb);
     storage_init(se);
 
@@ -289,7 +289,7 @@ static void test_outer_fail_fast_when_all_pinned(void)
     for (int i = 0; i < 9; i++) CHECK(make_schema(i, 1) == MYDB_OK, "fixture schema created");
 
     PartitionBuffer *pb = (PartitionBuffer *)malloc(sizeof(PartitionBuffer));
-    StorageEngine   *se = (StorageEngine *)malloc(sizeof(StorageEngine));
+    StorageEngine   *se = (StorageEngine *)aligned_alloc(alignof(StorageEngine), sizeof(StorageEngine));
     pb_init(pb);
     storage_init(se);
 
@@ -337,7 +337,7 @@ static void test_inner_eviction(void)
     CHECK(make_schema(0, 33) == MYDB_OK, "33-relation fixture schema created");
 
     PartitionBuffer *pb = (PartitionBuffer *)malloc(sizeof(PartitionBuffer));
-    StorageEngine   *se = (StorageEngine *)malloc(sizeof(StorageEngine));
+    StorageEngine   *se = (StorageEngine *)aligned_alloc(alignof(StorageEngine), sizeof(StorageEngine));
     pb_init(pb);
     storage_init(se);
     char path[512]; schema_path(0, path, sizeof(path));
@@ -389,7 +389,7 @@ static void test_inner_eviction_skips_pinned(void)
     CHECK(make_schema(0, 33) == MYDB_OK, "33-relation fixture schema created");
 
     PartitionBuffer *pb = (PartitionBuffer *)malloc(sizeof(PartitionBuffer));
-    StorageEngine   *se = (StorageEngine *)malloc(sizeof(StorageEngine));
+    StorageEngine   *se = (StorageEngine *)aligned_alloc(alignof(StorageEngine), sizeof(StorageEngine));
     pb_init(pb);
     storage_init(se);
     char path[512]; schema_path(0, path, sizeof(path));
@@ -427,7 +427,7 @@ static void test_inner_fail_fast_when_all_pinned(void)
     CHECK(make_schema(0, 33) == MYDB_OK, "33-relation fixture schema created");
 
     PartitionBuffer *pb = (PartitionBuffer *)malloc(sizeof(PartitionBuffer));
-    StorageEngine   *se = (StorageEngine *)malloc(sizeof(StorageEngine));
+    StorageEngine   *se = (StorageEngine *)aligned_alloc(alignof(StorageEngine), sizeof(StorageEngine));
     pb_init(pb);
     storage_init(se);
     char path[512]; schema_path(0, path, sizeof(path));
@@ -458,7 +458,7 @@ static void test_invalidate_page(void)
     CHECK(make_schema(0, 1) == MYDB_OK, "fixture schema created");
 
     PartitionBuffer *pb = (PartitionBuffer *)malloc(sizeof(PartitionBuffer));
-    StorageEngine   *se = (StorageEngine *)malloc(sizeof(StorageEngine));
+    StorageEngine   *se = (StorageEngine *)aligned_alloc(alignof(StorageEngine), sizeof(StorageEngine));
     pb_init(pb);
     storage_init(se);
     char path[512]; schema_path(0, path, sizeof(path));
@@ -496,7 +496,7 @@ static void test_remove_resets_cache(void)
     CHECK(make_schema(1, 1) == MYDB_OK, "fixture schema rm2 created");
 
     PartitionBuffer *pb = (PartitionBuffer *)malloc(sizeof(PartitionBuffer));
-    StorageEngine   *se = (StorageEngine *)malloc(sizeof(StorageEngine));
+    StorageEngine   *se = (StorageEngine *)aligned_alloc(alignof(StorageEngine), sizeof(StorageEngine));
     pb_init(pb);
     storage_init(se);
 
@@ -543,7 +543,7 @@ static void test_mark_dirty_flags(void)
     CHECK(make_schema(0, 1) == MYDB_OK, "fixture schema created");
 
     PartitionBuffer *pb = (PartitionBuffer *)malloc(sizeof(PartitionBuffer));
-    StorageEngine   *se = (StorageEngine *)malloc(sizeof(StorageEngine));
+    StorageEngine   *se = (StorageEngine *)aligned_alloc(alignof(StorageEngine), sizeof(StorageEngine));
     pb_init(pb);
     storage_init(se);
     char path[512]; schema_path(0, path, sizeof(path));
@@ -574,7 +574,7 @@ static void test_flush_slot_dirty_persists_and_clears(void)
     CHECK(make_schema(0, 1) == MYDB_OK, "fixture schema created");
 
     PartitionBuffer *pb = (PartitionBuffer *)malloc(sizeof(PartitionBuffer));
-    StorageEngine   *se = (StorageEngine *)malloc(sizeof(StorageEngine));
+    StorageEngine   *se = (StorageEngine *)aligned_alloc(alignof(StorageEngine), sizeof(StorageEngine));
     pb_init(pb);
     storage_init(se);
     char path[512]; schema_path(0, path, sizeof(path));
@@ -621,7 +621,7 @@ static void test_discard_slot_dirty_reverts_and_clears(void)
     CHECK(make_schema(0, 1) == MYDB_OK, "fixture schema created");
 
     PartitionBuffer *pb = (PartitionBuffer *)malloc(sizeof(PartitionBuffer));
-    StorageEngine   *se = (StorageEngine *)malloc(sizeof(StorageEngine));
+    StorageEngine   *se = (StorageEngine *)aligned_alloc(alignof(StorageEngine), sizeof(StorageEngine));
     pb_init(pb);
     storage_init(se);
     char path[512]; schema_path(0, path, sizeof(path));
@@ -672,7 +672,7 @@ static void test_outer_eviction_flushes_dirty_slot(void)
     for (int i = 0; i < 9; i++) CHECK(make_schema(i, 1) == MYDB_OK, "fixture schema created");
 
     PartitionBuffer *pb = (PartitionBuffer *)malloc(sizeof(PartitionBuffer));
-    StorageEngine   *se = (StorageEngine *)malloc(sizeof(StorageEngine));
+    StorageEngine   *se = (StorageEngine *)aligned_alloc(alignof(StorageEngine), sizeof(StorageEngine));
     pb_init(pb);
     storage_init(se);
 
@@ -722,7 +722,7 @@ static void test_inner_eviction_flushes_dirty_frame(void)
     CHECK(make_schema(0, 33) == MYDB_OK, "33-relation fixture schema created");
 
     PartitionBuffer *pb = (PartitionBuffer *)malloc(sizeof(PartitionBuffer));
-    StorageEngine   *se = (StorageEngine *)malloc(sizeof(StorageEngine));
+    StorageEngine   *se = (StorageEngine *)aligned_alloc(alignof(StorageEngine), sizeof(StorageEngine));
     pb_init(pb);
     storage_init(se);
     char path[512]; schema_path(0, path, sizeof(path));

@@ -2,6 +2,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <sys/stat.h>
 
 #include "common.h"
@@ -429,6 +430,29 @@ static void test_bulk_insert_defers_quota_until_commit(void)
     teardown_ctx(ctx);
 }
 
+/* pctx_init allocates the context 4 KB-aligned (the buffer pool's page
+ * bytes need it) and still zeroes the fields outside the storage engine,
+ * as calloc did. */
+static void test_pctx_init_aligned(void)
+{
+    printf("\n[test_pctx_init_aligned]\n");
+    cleanup();
+    mkdir(TEST_PART_DIR, 0755);
+
+    PartitionCtx *ctx = pctx_init(TEST_PID, TEST_PART_DIR);
+    CHECK(ctx != NULL, "pctx_init succeeds");
+    if (!ctx) return;
+
+    CHECK((uintptr_t)ctx % BP_PAGE_ALIGN == 0 &&
+          (uintptr_t)ctx->storage.bp.pages[0] % BP_PAGE_ALIGN == 0,
+          "context and page bytes start on a 4 KB OS page boundary");
+    CHECK(ctx->n_refs == 0 && ctx->current_schema_name[0] == '\0',
+          "fields outside storage are zeroed");
+
+    pctx_close(ctx);
+    free(ctx);
+}
+
 /* ------------------------------------------------------------------ */
 /*  Main                                                               */
 /* ------------------------------------------------------------------ */
@@ -437,6 +461,7 @@ int main(void)
 {
     printf("=== test_pm_api ===\n");
 
+    test_pctx_init_aligned();
     test_find_increments_pin_count();
     test_release_clamped_at_zero();
     test_find_missing_relation();

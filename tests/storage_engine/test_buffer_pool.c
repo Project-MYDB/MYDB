@@ -3,6 +3,7 @@
 #include <unistd.h>
 #include <assert.h>
 #include <stdlib.h>
+#include <stdint.h>
 
 #include "buffer_pool.h"
 #include "page.h"
@@ -234,6 +235,83 @@ static void test_lru_order(void)
     disk_close(&dm);
 }
 
+/* A miss whose load fails (bad checksum) must leave the victim frame
+ * empty, not still keyed as the evicted page with the new bytes in it
+ * (T-037). Before the fix, the next fetch of page 1 was a "hit" that
+ * returned the corrupt page's bytes. */
+static void test_failed_load_empties_victim(void)
+{
+    printf("\n[test_failed_load_empties_victim]\n");
+    cleanup();
+
+    DiskManager dm;
+    disk_create(&dm, TEST_FILE);
+    for (int i = 0; i < BUFFER_POOL_SIZE + 1; i++) {
+        uint32_t pno;
+        disk_alloc_page(&dm, &pno);   /* pages 1 .. N+1, zeroed */
+    }
+
+    uint8_t buf[PAGE_SIZE];
+    /* page 1: a real page, so its header says page_no 1 */
+    page_init(buf, 1, PAGE_TYPE_DATA);
+    page_set_checksum(buf);
+    disk_write_page(&dm, 1, buf);
+    /* page N+1: a real header but a broken checksum */
+    uint32_t bad = BUFFER_POOL_SIZE + 1;
+    page_init(buf, bad, PAGE_TYPE_DATA);
+    page_set_checksum(buf);
+    buf[USER_RECORDS_OFFSET] ^= 0xFF;
+    disk_write_page(&dm, bad, buf);
+
+    static BufferPool bp;
+    bp_init(&bp);
+
+    /* Fill the pool: page 1 in frame 0 is the LRU victim */
+    for (int i = 1; i <= BUFFER_POOL_SIZE; i++) {
+        bp_fetch_page(&bp, &dm, TABLE_ID, (uint32_t)i);
+        bp_unpin_page(&bp, TABLE_ID, (uint32_t)i, 0);
+    }
+
+    CHECK(bp_fetch_page(&bp, &dm, TABLE_ID, bad) == NULL,
+          "fetch of the corrupt page fails");
+    CHECK(bp.keys[0].is_valid == 0 && bp.num_valid == BUFFER_POOL_SIZE - 1,
+          "the victim frame is left empty");
+
+    uint8_t *p1 = bp_fetch_page(&bp, &dm, TABLE_ID, 1);
+    PageHeader ph;
+    if (p1) page_read_header(p1, &ph);
+    CHECK(p1 != NULL && ph.page_no == 1,
+          "page 1 is read again from disk, not served from the stale frame");
+    bp_unpin_page(&bp, TABLE_ID, 1, 0);
+
+    disk_close(&dm);
+}
+
+/* bp_evict_table drops the table's pages from the hash too: a later
+ * fetch is a miss that reads the page again (T-017). */
+static void test_evict_table_clears_hash(void)
+{
+    printf("\n[test_evict_table_clears_hash]\n");
+    cleanup();
+
+    DiskManager dm;
+    disk_create(&dm, TEST_FILE);
+    uint32_t pno;
+    disk_alloc_page(&dm, &pno);   /* page 1 */
+
+    static BufferPool bp;
+    bp_init(&bp);
+
+    bp_fetch_page(&bp, &dm, 7, 1);
+    bp_unpin_page(&bp, 7, 1, 0);
+    CHECK(bp_evict_table(&bp, 7) == MYDB_OK && bp.num_valid == 0,
+          "evict table empties its frame");
+    CHECK(bp_unpin_page(&bp, 7, 1, 0) == MYDB_ERR,
+          "the evicted page is no longer found");
+
+    disk_close(&dm);
+}
+
 /* storage_init on garbage memory (malloc) must still initialise the
  * engine and its pool, even when the garbage makes `initialized` non-zero
  * (T-019). */
@@ -241,7 +319,7 @@ static void test_storage_init_on_garbage(void)
 {
     printf("\n[test_storage_init_on_garbage]\n");
 
-    StorageEngine *se = (StorageEngine *)malloc(sizeof(StorageEngine));
+    StorageEngine *se = (StorageEngine *)aligned_alloc(alignof(StorageEngine), sizeof(StorageEngine));
     assert(se != NULL);
     memset(se, 0x55, sizeof(*se));   /* what MALLOC_PERTURB_=170 leaves */
 
@@ -255,6 +333,9 @@ static void test_storage_init_on_garbage(void)
     CHECK(keys_clear && se->bp.num_valid == 0, "buffer pool keys are cleared");
     CHECK(se->bp.lru.head == BUFFER_POOL_SIZE - 1 && se->bp.lru.tail == 0,
           "LRU list is set up");
+    CHECK((uintptr_t)se->bp.pages[0] % BP_PAGE_ALIGN == 0 &&
+          (uintptr_t)se->bp.pages[1] % BP_PAGE_ALIGN == 0,
+          "page bytes start on a 4 KB OS page boundary");
 
     storage_shutdown(se);
     free(se);
@@ -342,6 +423,8 @@ int main(void)
     test_lru_eviction();
     test_fill_from_frame0();
     test_lru_order();
+    test_failed_load_empties_victim();
+    test_evict_table_clears_hash();
     test_init_keeps_page_bytes();
     test_storage_init_on_garbage();
     test_page0_rejected();

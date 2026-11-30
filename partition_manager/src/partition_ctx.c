@@ -8,6 +8,8 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stddef.h>   /* offsetof */
+#include <stdalign.h> /* alignof */
 
 /* ------------------------------------------------------------------ */
 /*  Lifecycle                                                           */
@@ -17,8 +19,21 @@ PartitionCtx *pctx_init(uint32_t partition_id, const char *partition_path)
 {
     if (!partition_path) return NULL;
 
-    PartitionCtx *ctx = (PartitionCtx *)calloc(1, sizeof(PartitionCtx));
+    /*
+     * PartitionCtx is 4 KB-aligned (the buffer pool's page bytes are, see
+     * buffer_pool.h), and calloc only gives 16 bytes, so use aligned_alloc.
+     * aligned_alloc does not zero, so zero every field outside `storage`
+     * here; storage_init sets every StorageEngine field (T-019) and leaves
+     * the 64 MB of page bytes untouched, so they are not paged in (T-015).
+     * free(ctx) still works.
+     */
+    PartitionCtx *ctx = (PartitionCtx *)aligned_alloc(alignof(PartitionCtx),
+                                                      sizeof(PartitionCtx));
     if (!ctx) return NULL;
+    size_t storage_start = offsetof(PartitionCtx, storage);
+    size_t storage_end   = storage_start + sizeof(ctx->storage);
+    memset(ctx, 0, storage_start);
+    memset((char *)ctx + storage_end, 0, sizeof(PartitionCtx) - storage_end);
 
     ctx->partition_id = partition_id;
     strncpy(ctx->partition_path, partition_path,

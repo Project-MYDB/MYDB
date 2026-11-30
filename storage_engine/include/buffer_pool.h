@@ -7,6 +7,7 @@
 #include "common.h"
 #include "disk_manager.h"
 #include "lru_list.h"
+#include "bp_page_hash.h"
 
 /*
  * buffer_pool.h — LRU page cache
@@ -30,7 +31,8 @@
  * One cache frame is split over three arrays: frame i is keys[i],
  * pages[i] and dm[i]. find_frame() and lru_find_victim() read only the
  * keys, so a lookup walks a small packed array instead of jumping 16 KB
- * from one frame to the next (T-015).
+ * from one frame to the next (T-015). find_frame() now asks bp_page_hash
+ * instead of walking the keys (T-017).
  */
 
 /*
@@ -50,11 +52,18 @@ typedef struct {
 
 static_assert(sizeof(BPFrameKey) == 16, "BPFrameKey must stay 16 bytes");
 
+/* OS page size the frame bytes are aligned to (see pages[] below). */
+#define BP_PAGE_ALIGN 4096
+
 /* The buffer pool — BUFFER_POOL_SIZE frames, LRU eviction */
 typedef struct {
     BPFrameKey   keys[BUFFER_POOL_SIZE];
-    /* raw page bytes; bp_init does not zero them, a load overwrites them */
-    uint8_t      pages[BUFFER_POOL_SIZE][PAGE_SIZE];
+    /* raw page bytes; bp_init does not zero them, a load overwrites them.
+     * Aligned to the OS page (4 KB), so each 16 KB frame covers exactly 4
+     * OS pages, not 5. This makes BufferPool, StorageEngine and
+     * PartitionCtx 4 KB-aligned too: malloc/calloc do not give that, so
+     * allocate them with aligned_alloc(alignof(T), sizeof(T)). */
+    alignas(BP_PAGE_ALIGN) uint8_t pages[BUFFER_POOL_SIZE][PAGE_SIZE];
     DiskManager *dm[BUFFER_POOL_SIZE]; /* DM for each frame's table — used on flush/evict */
     /*
      * LRU list of frame numbers, a doubly linked list (T-017).
@@ -63,6 +72,11 @@ typedef struct {
      * See lru_list.h.
      */
     LruList      lru;
+    /*
+     * (table_id, page_no) -> frame, for every valid frame (T-017).
+     * Holds exactly the frames with keys[i].is_valid == 1. See bp_page_hash.h.
+     */
+    BPPageHash   bp_page_hash;
     int      num_valid; /* number of frames currently in use */
 } BufferPool;
 

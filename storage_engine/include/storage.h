@@ -34,8 +34,10 @@ extern "C" {
  *
  * Usage (called by partition_manager). A StorageEngine is ~67 MB (the
  * buffer pool), too big for the stack, so it lives on the heap (in
- * practice embedded in a calloc'd PartitionCtx):
- *   StorageEngine *se = malloc(sizeof(StorageEngine));   // or calloc
+ * practice embedded in a PartitionCtx, see pctx_init). It is 4 KB-aligned
+ * (the buffer pool's page bytes), which malloc/calloc do not give:
+ *   StorageEngine *se = aligned_alloc(alignof(StorageEngine),
+ *                                     sizeof(StorageEngine));
  *   storage_init(se);                            // sets every field
  *   storage_set_context(se, partition_path);     // once, at partition init
  *   storage_insert(se, rel, row, trx_id, &rid);  // schema rides in rel
