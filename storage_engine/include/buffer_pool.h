@@ -1,6 +1,9 @@
 #ifndef BUFFER_POOL_H
 #define BUFFER_POOL_H
 
+#include <assert.h>    /* static_assert, same spelling in C11 and C++ */
+#include <stdalign.h>  /* alignas, same spelling in C11 and C++ */
+
 #include "common.h"
 #include "disk_manager.h"
 
@@ -22,20 +25,36 @@
  * fetched through the buffer pool. Use disk_read_header() directly.
  */
 
-/* One cache frame holding a single page */
+/*
+ * One cache frame is split over three arrays: frame i is keys[i],
+ * pages[i] and dm[i]. find_frame() and lru_find_victim() read only the
+ * keys, so a lookup walks a small packed array instead of jumping 16 KB
+ * from one frame to the next (T-015).
+ */
+
+/*
+ * The fields a lookup reads. 16 bytes and 16-byte aligned, so no key is
+ * split across two cache lines. alignas(16) also makes BufferPool,
+ * StorageEngine and PartitionCtx 16-aligned, so keys[] starts on a 16-byte
+ * boundary wherever the pool is embedded (calloc gives 16-byte alignment).
+ */
 typedef struct {
-    uint8_t      data[PAGE_SIZE]; /* raw page bytes */
-    uint32_t     page_no;         /* which page is loaded here */
-    int          table_id;        /* which table this page belongs to */
-    DiskManager *dm;              /* DM for this frame's table — used on flush/evict */
+    alignas(16) uint32_t page_no;         /* which page is loaded here */
+    int32_t      table_id;        /* which table this page belongs to */
     uint16_t     pin_count;       /* >0 means in use, cannot be evicted */
     uint8_t      is_dirty;        /* 1 = modified since last flush */
     uint8_t      is_valid;        /* 1 = frame holds a real page */
-} BPFrame;
+    uint32_t     reserved;        /* pads the key to 16 bytes */
+} BPFrameKey;
+
+static_assert(sizeof(BPFrameKey) == 16, "BPFrameKey must stay 16 bytes");
 
 /* The buffer pool — BUFFER_POOL_SIZE frames, LRU eviction */
 typedef struct {
-    BPFrame  frames[BUFFER_POOL_SIZE];
+    BPFrameKey   keys[BUFFER_POOL_SIZE];
+    /* raw page bytes; bp_init does not zero them, a load overwrites them */
+    uint8_t      pages[BUFFER_POOL_SIZE][PAGE_SIZE];
+    DiskManager *dm[BUFFER_POOL_SIZE]; /* DM for each frame's table — used on flush/evict */
     /*
      * lru_order[0] = index of the most-recently-used frame (MRU)
      * lru_order[BUFFER_POOL_SIZE-1] = least-recently-used frame (LRU)
@@ -48,7 +67,8 @@ typedef struct {
 /*  Functions                                                           */
 /* ------------------------------------------------------------------ */
 
-/* Zero all frames, reset the LRU list. */
+/* Zero the frame keys and DM pointers, reset the LRU list.
+ * The page bytes are not zeroed: a frame is only read after a load fills it. */
 void bp_init(BufferPool *bp);
 
 /*
@@ -70,7 +90,7 @@ int bp_unpin_page(BufferPool *bp, int table_id, uint32_t page_no, int dirty);
 
 /*
  * Flush a single dirty page to disk immediately.
- * Uses the DiskManager stored on the frame at fetch/alloc time.
+ * Uses the DiskManager recorded for the frame (bp->dm[]) at fetch/alloc time.
  */
 int bp_flush_page(BufferPool *bp, int table_id, uint32_t page_no);
 
@@ -95,7 +115,7 @@ uint8_t *bp_alloc_page(BufferPool *bp, DiskManager *dm,
  * calling this. Does NOT flush — caller must call bp_flush_table first
  * if dirty pages should be persisted.
  *
- * IMPORTANT: any frame for this table_id stores a DiskManager pointer.
+ * IMPORTANT: any frame for this table_id stores a DiskManager pointer in bp->dm[].
  * The caller must call bp_evict_table BEFORE the DiskManager is closed
  * or freed, otherwise stale DM pointers remain on the frames.
  */

@@ -145,6 +145,52 @@ static void test_lru_eviction(void)
     disk_close(&dm);
 }
 
+/* A fresh pool fills from frame 0 upward: page 1 -> frame 0, page 2 ->
+ * frame 1, page 3 -> frame 2 (T-014). */
+static void test_fill_from_frame0(void)
+{
+    printf("\n[test_fill_from_frame0]\n");
+    cleanup();
+
+    DiskManager dm;
+    disk_create(&dm, TEST_FILE);
+    for (int i = 0; i < 3; i++) {
+        uint32_t pno;
+        disk_alloc_page(&dm, &pno); /* pages 1, 2, 3 */
+    }
+
+    static BufferPool bp;
+    bp_init(&bp);
+
+    /* Fetch pages 1..3; each one must land in the next frame from 0 */
+    for (int i = 0; i < 3; i++) {
+        uint32_t pno = (uint32_t)(i + 1);
+        uint8_t *p = bp_fetch_page(&bp, &dm, TABLE_ID, pno);
+        CHECK(p == bp.pages[i], "page lands in the next frame from frame 0");
+        bp_unpin_page(&bp, TABLE_ID, pno, 0);
+    }
+
+    disk_close(&dm);
+}
+
+/* bp_init clears the keys but leaves the page bytes alone (T-015). */
+static void test_init_keeps_page_bytes(void)
+{
+    printf("\n[test_init_keeps_page_bytes]\n");
+
+    static BufferPool bp;
+    memset(bp.pages[0], 0xAA, PAGE_SIZE);
+    memset(bp.pages[BUFFER_POOL_SIZE - 1], 0xAA, PAGE_SIZE);
+    bp.keys[0].is_valid = 1;
+
+    bp_init(&bp);
+
+    CHECK(bp.keys[0].is_valid == 0, "bp_init clears the frame keys");
+    CHECK(bp.pages[0][0] == 0xAA && bp.pages[0][PAGE_SIZE - 1] == 0xAA &&
+          bp.pages[BUFFER_POOL_SIZE - 1][0] == 0xAA,
+          "bp_init leaves the page bytes untouched");
+}
+
 static void test_page0_rejected(void)
 {
     printf("\n[test_page0_rejected]\n");
@@ -207,6 +253,8 @@ int main(void)
     test_dirty_flush();
     test_cache_hit();
     test_lru_eviction();
+    test_fill_from_frame0();
+    test_init_keeps_page_bytes();
     test_page0_rejected();
     test_alloc_page();
 

@@ -333,7 +333,17 @@ int storage_init(StorageEngine *se)
     if (!se) return MYDB_ERR;
     if (se->initialized) return MYDB_OK;
 
-    memset(se, 0, sizeof(*se));
+    /*
+     * Zero every field except the buffer pool. A memset over the whole
+     * StorageEngine would also zero the pool's page bytes (64 MB), so an
+     * idle partition would use its full pool in RAM. bp_init() clears the
+     * part of the pool that needs clearing (T-015).
+     */
+    memset(se->partition_path, 0, sizeof(se->partition_path));
+    memset(se->open_tables,    0, sizeof(se->open_tables));
+    se->num_open        = 0;
+    se->initialized     = 0;
+    se->last_written_dm = NULL;
 
     bp_init(&se->bp);
 

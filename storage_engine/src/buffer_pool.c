@@ -43,8 +43,8 @@ static int lru_find_victim(BufferPool *bp)
 {
     for (int i = BUFFER_POOL_SIZE - 1; i >= 0; i--) {
         int fi = bp->lru_order[i];
-        if (!bp->frames[fi].is_valid) return fi;       /* empty frame */
-        if (bp->frames[fi].pin_count == 0) return fi;  /* unpinned */
+        if (!bp->keys[fi].is_valid) return fi;       /* empty frame */
+        if (bp->keys[fi].pin_count == 0) return fi;  /* unpinned */
     }
     return -1; /* all frames are pinned */
 }
@@ -55,9 +55,9 @@ static int lru_find_victim(BufferPool *bp)
 static int find_frame(BufferPool *bp, int table_id, uint32_t page_no)
 {
     for (int i = 0; i < BUFFER_POOL_SIZE; i++) {
-        if (bp->frames[i].is_valid &&
-            bp->frames[i].table_id == table_id &&
-            bp->frames[i].page_no  == page_no)
+        if (bp->keys[i].is_valid &&
+            bp->keys[i].table_id == table_id &&
+            bp->keys[i].page_no  == page_no)
             return i;
     }
     return -1;
@@ -69,10 +69,25 @@ static int find_frame(BufferPool *bp, int table_id, uint32_t page_no)
 
 void bp_init(BufferPool *bp)
 {
-    memset(bp, 0, sizeof(BufferPool));
-    /* Initialise LRU list to 0,1,2,...,63 (all invalid so order doesn't matter) */
+    /*
+     * Zero the keys and DM pointers, but not the page bytes (T-015).
+     * Zeroing pages[] would touch the whole pool (64 MB) at start-up, so
+     * even an idle partition would use its full pool in RAM. A frame is
+     * only read after a load fills it, so its bytes need no clearing.
+     */
+    memset(bp->keys, 0, sizeof(bp->keys));
+    memset(bp->dm,   0, sizeof(bp->dm));
+    bp->num_valid = 0;
+
+    /*
+     * Initialise LRU list back to front: N-1, N-2, ..., 0.
+     * lru_find_victim() takes frames from the back of this list, so new
+     * pages land in frame 0, 1, 2, ... in order. find_frame() also walks
+     * from frame 0, so a lookup only walks the frames in use instead of
+     * every empty frame first (T-014).
+     */
     for (int i = 0; i < BUFFER_POOL_SIZE; i++)
-        bp->lru_order[i] = i;
+        bp->lru_order[i] = BUFFER_POOL_SIZE - 1 - i;
 }
 
 uint8_t *bp_fetch_page(BufferPool *bp, DiskManager *dm,
@@ -84,16 +99,16 @@ uint8_t *bp_fetch_page(BufferPool *bp, DiskManager *dm,
     /* Cache hit */
     int fi = find_frame(bp, table_id, page_no);
     if (fi >= 0) {
-        bp->frames[fi].pin_count++;
+        bp->keys[fi].pin_count++;
         lru_touch(bp, fi);
-        return bp->frames[fi].data;
+        return bp->pages[fi];
     }
 
     /* Cache miss — find a victim frame */
     int victim = lru_find_victim(bp);
     if (victim < 0) return NULL; /* all frames pinned */
 
-    BPFrame *f = &bp->frames[victim];
+    BPFrameKey *k = &bp->keys[victim];
 
     /*
      * Flush the victim's page to disk if it was modified.
@@ -101,14 +116,14 @@ uint8_t *bp_fetch_page(BufferPool *bp, DiskManager *dm,
      * a possibly-different table, and using it would write the victim's
      * bytes into the wrong file.
      */
-    if (f->is_valid && f->is_dirty) {
-        page_set_checksum(f->data);
-        if (disk_write_page(f->dm, f->page_no, f->data) != MYDB_OK)
+    if (k->is_valid && k->is_dirty) {
+        page_set_checksum(bp->pages[victim]);
+        if (disk_write_page(bp->dm[victim], k->page_no, bp->pages[victim]) != MYDB_OK)
             return NULL;
     }
 
     /* Load the requested page into this frame */
-    if (disk_read_page(dm, page_no, f->data) != MYDB_OK)
+    if (disk_read_page(dm, page_no, bp->pages[victim]) != MYDB_OK)
         return NULL;
 
     /*
@@ -117,31 +132,31 @@ uint8_t *bp_fetch_page(BufferPool *bp, DiskManager *dm,
      * bp_alloc_page returns those zeroed pages so the caller can init them.
      */
     PageHeader phdr;
-    page_read_header(f->data, &phdr);
-    if (phdr.page_no != 0 && page_verify_checksum(f->data) != MYDB_OK)
+    page_read_header(bp->pages[victim], &phdr);
+    if (phdr.page_no != 0 && page_verify_checksum(bp->pages[victim]) != MYDB_OK)
         return NULL;
 
-    f->page_no   = page_no;
-    f->table_id  = table_id;
-    f->dm        = dm;
-    f->pin_count = 1;
-    f->is_dirty  = 0;
-    f->is_valid  = 1;
+    k->page_no   = page_no;
+    k->table_id  = table_id;
+    k->pin_count = 1;
+    k->is_dirty  = 0;
+    k->is_valid  = 1;
+    bp->dm[victim] = dm;
 
     if (bp->num_valid < BUFFER_POOL_SIZE) bp->num_valid++;
     lru_touch(bp, victim);   /* promotes victim to MRU */
 
-    return f->data;
+    return bp->pages[victim];
 }
 
 int bp_unpin_page(BufferPool *bp, int table_id, uint32_t page_no, int dirty)
 {
     int fi = find_frame(bp, table_id, page_no);
     if (fi < 0) return MYDB_ERR;
-    if (bp->frames[fi].pin_count == 0) return MYDB_ERR;
+    if (bp->keys[fi].pin_count == 0) return MYDB_ERR;
 
-    bp->frames[fi].pin_count--;
-    if (dirty) bp->frames[fi].is_dirty = 1;
+    bp->keys[fi].pin_count--;
+    if (dirty) bp->keys[fi].is_dirty = 1;
     return MYDB_OK;
 }
 
@@ -150,12 +165,12 @@ int bp_flush_page(BufferPool *bp, int table_id, uint32_t page_no)
     int fi = find_frame(bp, table_id, page_no);
     if (fi < 0) return MYDB_OK; /* not in cache — nothing to flush */
 
-    BPFrame *f = &bp->frames[fi];
-    if (f->is_dirty) {
-        page_set_checksum(f->data);
-        if (disk_write_page(f->dm, f->page_no, f->data) != MYDB_OK)
+    BPFrameKey *k = &bp->keys[fi];
+    if (k->is_dirty) {
+        page_set_checksum(bp->pages[fi]);
+        if (disk_write_page(bp->dm[fi], k->page_no, bp->pages[fi]) != MYDB_OK)
             return MYDB_ERR;
-        f->is_dirty = 0;
+        k->is_dirty = 0;
     }
     return MYDB_OK;
 }
@@ -166,22 +181,22 @@ int bp_flush_table(BufferPool *bp, int table_id)
      * Try to flush every dirty page belonging to this table even if one
      * write fails. Returning early on the first failure would leave the
      * remaining dirty pages stuck in the buffer pool while the caller
-     * (e.g. trx_commit) treats the table as half-flushed.
+     * (e.g., trx_commit) treats the table as half-flushed.
      */
     int rc = MYDB_OK;
     for (int i = 0; i < BUFFER_POOL_SIZE; i++) {
-        BPFrame *f = &bp->frames[i];
-        if (!f->is_valid) continue;
-        if (f->table_id != table_id) continue;
-        if (!f->is_dirty) continue;
+        BPFrameKey *k = &bp->keys[i];
+        if (!k->is_valid) continue;
+        if (k->table_id != table_id) continue;
+        if (!k->is_dirty) continue;
 
-        page_set_checksum(f->data);
-        if (disk_write_page(f->dm, f->page_no, f->data) != MYDB_OK) {
+        page_set_checksum(bp->pages[i]);
+        if (disk_write_page(bp->dm[i], k->page_no, bp->pages[i]) != MYDB_OK) {
             rc = MYDB_ERR;
             /* leave is_dirty = 1 so a later flush can retry this page */
             continue;
         }
-        f->is_dirty = 0;
+        k->is_dirty = 0;
     }
     return rc;
 }
@@ -190,15 +205,15 @@ int bp_flush_dirty_all(BufferPool *bp)
 {
     int rc = MYDB_OK;
     for (int i = 0; i < BUFFER_POOL_SIZE; i++) {
-        BPFrame *f = &bp->frames[i];
-        if (!f->is_valid || !f->is_dirty) continue;
+        BPFrameKey *k = &bp->keys[i];
+        if (!k->is_valid || !k->is_dirty) continue;
 
-        page_set_checksum(f->data);
-        if (disk_write_page(f->dm, f->page_no, f->data) != MYDB_OK) {
+        page_set_checksum(bp->pages[i]);
+        if (disk_write_page(bp->dm[i], k->page_no, bp->pages[i]) != MYDB_OK) {
             rc = MYDB_ERR;
             continue;
         }
-        f->is_dirty = 0;
+        k->is_dirty = 0;
     }
     return rc;
 }
@@ -221,12 +236,15 @@ uint8_t *bp_alloc_page(BufferPool *bp, DiskManager *dm,
 int bp_evict_table(BufferPool *bp, int table_id)
 {
     for (int i = 0; i < BUFFER_POOL_SIZE; i++) {
-        if (!bp->frames[i].is_valid) continue;
-        if (bp->frames[i].table_id != table_id) continue;
-        if (bp->frames[i].pin_count > 0) return MYDB_ERR; /* still in use */
+        if (!bp->keys[i].is_valid) continue;
+        if (bp->keys[i].table_id != table_id) continue;
+        if (bp->keys[i].pin_count > 0) return MYDB_ERR; /* still in use */
 
-        /* Evict: just invalidate — caller must flush first */
-        memset(&bp->frames[i], 0, sizeof(BPFrame));
+        /* Evict: just invalidate — caller must flush first.
+         * Only the key and DM pointer are cleared; the page bytes stay
+         * until a later load overwrites them. */
+        memset(&bp->keys[i], 0, sizeof(BPFrameKey));
+        bp->dm[i] = NULL;
     }
     return MYDB_OK;
 }
