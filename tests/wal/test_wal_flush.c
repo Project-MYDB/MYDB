@@ -58,12 +58,20 @@ static void cleanup(void)
     rmdir(TEST_WAL_DIR);
 }
 
-/* A fresh directory and a WalManager on it: segment 0, write_lsn 0. */
-static bool fresh(WalManager *wm)
+/* A fresh directory and a WalManager on it: segment 0, write_lsn 0,
+ * the background writer still running. */
+static bool fresh_with_bg_writer(WalManager *wm)
 {
     cleanup();
     memset(wm, 0, sizeof(*wm));
     return wal_manager_init(wm, TEST_WAL_DIR, 1) == MYDB_OK;
+}
+
+/* The same with the bg writer stopped: most tests run the write step by
+ * hand. A step before the stop found an empty ring. */
+static bool fresh(WalManager *wm)
+{
+    return fresh_with_bg_writer(wm) && wal_bg_writer_stop(wm) == MYDB_OK;
 }
 
 static void done(WalManager *wm)
@@ -807,13 +815,15 @@ static void test_concurrent_space_waiters(void)
 
 /* Eight sessions insert and commit every batch: commit leaders and their
  * followers on flush_lock, writes through write_lock, space waiters when
- * the ring fills. */
+ * the ring fills, and the background writer taking write_lock between
+ * them. */
 static void test_concurrent_commits(void)
 {
     printf("\n[test_concurrent_commits]\n");
     WalManager wm;
     CiSession  s[CI_SESSIONS];
-    CHECK(fresh(&wm) && sessions_setup(s, CI_SESSIONS, &wm, 1u << 19, 1), "fresh log, 8 sessions of 512 KB");
+    CHECK(fresh_with_bg_writer(&wm) && sessions_setup(s, CI_SESSIONS, &wm, 1u << 19, 1),
+          "fresh log with the background writer on, 8 sessions of 512 KB");
 
     CHECK(run_sessions(s, CI_SESSIONS), "8 session threads ran to the end");
     bool calls_ok = true;

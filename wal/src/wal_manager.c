@@ -7,7 +7,7 @@ int wal_manager_init(WalManager *wm, const char *wal_dir, uint32_t partition_id)
 {
     if (!wm || !wal_dir) return MYDB_ERR;
     wm->locks_up       = false;
-    wm->worker.started = false;
+    wm->bg_writer.started = false;
 
     if (wal_segment_pool_init(&wm->pool, wal_dir, partition_id) != MYDB_OK)
         return MYDB_ERR;
@@ -100,10 +100,10 @@ int wal_manager_init(WalManager *wm, const char *wal_dir, uint32_t partition_id)
     atomic_store_explicit(&wm->write_lsn,   resume, memory_order_relaxed);
     atomic_store_explicit(&wm->flushed_lsn, resume, memory_order_relaxed);
 
-    /* The worker last: it uses the pool and flush_lock. Every segment
-     * before the resume point's is synced already. */
-    if (wal_worker_start(&wm->worker, &wm->pool, &wm->flush_lock,
-                         wal_lsn_segment(resume) << WAL_SEG_SHIFT) != MYDB_OK) {
+    /* The background writer last: its write steps use the ring, the
+     * locks and the pool. */
+    atomic_store_explicit(&wm->bg_writer_us, WAL_BG_WRITER_US, memory_order_relaxed);
+    if (wal_bg_writer_start(wm) != MYDB_OK) {
         wal_manager_shutdown(wm);
         return MYDB_ERR;
     }
@@ -114,9 +114,9 @@ int wal_manager_shutdown(WalManager *wm)
 {
     if (!wm) return MYDB_ERR;
 
-    /* The worker first: it syncs what was requested, using the pool and
-     * flush_lock. */
-    int rc = wal_worker_stop(&wm->worker);
+    /* The background writer first: its write steps use the ring, the
+     * locks and the pool. */
+    int rc = wal_bg_writer_stop(wm);
     if (wm->locks_up) {
         wal_gcl_destroy(&wm->write_lock);
         wal_gcl_destroy(&wm->flush_lock);

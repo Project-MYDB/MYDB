@@ -1,5 +1,5 @@
 add_library(wal STATIC
-    src/wal_worker.c
+    src/wal_bg_writer.c
     src/wal_page.c
     src/wal_types.c
     src/wal_segment.c

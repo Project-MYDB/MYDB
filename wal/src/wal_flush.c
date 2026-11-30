@@ -51,8 +51,7 @@ void wal_flush_scan(const WalManager *wm, WalScanResult *out)
 }
 
 /* curr_slot holds seg - 1: finish it, fdatasync it here, still holding
- * write_lock (as PostgreSQL's XLogWrite does at a segment's end), and
- * claim seg. This sync ends before the write step publishes a write_lsn
+ * write_lock, and claim seg. This sync ends before the write step publishes a write_lsn
  * in seg, so a commit that sees one finds seg - 1 synced. flushed_lsn is
  * moved to seg's start later, at the end of the write step. */
 static int roll_over(WalManager *wm, uint64_t seg)
@@ -161,7 +160,7 @@ static void wal_flush_hole_wait(WalManager *wm, uint64_t end, WalGcWaiter **wake
 
 int wal_log_write(WalManager *wm, uint64_t target)
 {
-    WalGcWaiter *to_wake = NULL;
+    WalGcWaiter *wake_list = NULL;
     int rc = MYDB_OK;
 
     for (;;) {
@@ -172,10 +171,10 @@ int wal_log_write(WalManager *wm, uint64_t target)
         assert(!r.tail);
         /* A hole, or a stop after a whole ring (then the wait may return
          * at once). */
-        wal_flush_hole_wait(wm, r.end_lsn, &to_wake);
+        wal_flush_hole_wait(wm, r.end_lsn, &wake_list);
     }
 
-    wal_gcl_wake_waiters(&to_wake, 0);   /* all */
+    wal_gcl_wake_waiters(&wake_list, 0);   /* all */
     wal_gcl_release(&wm->write_lock, atomic_load_explicit(&wm->write_lsn, memory_order_relaxed));
     return rc;
 }
@@ -204,8 +203,9 @@ int wal_log_flush(WalManager *wm, uint64_t lsn)
     }
 
     /* Sync everything written so far, not just up to lsn. Only the
-     * holder of flush_lock changes flushed_lsn: a rollover (and the
-     * worker) only try-acquire it, so it cannot change under us. */
+     * holder of flush_lock changes flushed_lsn: a rollover, in whichever
+     * thread runs the write step, only try-acquires it, so it cannot
+     * change under us. */
     uint64_t target  = atomic_load_explicit(&wm->write_lsn, memory_order_acquire);
     uint64_t flushed = atomic_load_explicit(&wm->flushed_lsn, memory_order_relaxed);
     if (target <= flushed) {             /* nothing new to sync */

@@ -30,11 +30,10 @@ add_executable(test_wal_segment_pool wal/test_wal_segment_pool.c)
 target_link_libraries(test_wal_segment_pool PRIVATE wal)
 add_test(NAME test_wal_segment_pool COMMAND test_wal_segment_pool)
 
-# wal_worker: the background fdatasync of finished segments and its
-# publishing of flushed_lsn.
-add_executable(test_wal_worker wal/test_wal_worker.c)
-target_link_libraries(test_wal_worker PRIVATE wal)
-add_test(NAME test_wal_worker COMMAND test_wal_worker)
+# wal_bg_writer: the background thread that writes the ring to the files.
+add_executable(test_wal_bg_writer wal/test_wal_bg_writer.c)
+target_link_libraries(test_wal_bg_writer PRIVATE wal)
+add_test(NAME test_wal_bg_writer COMMAND test_wal_bg_writer)
 
 # wal_insert: block counters, planning and copying pieces, wal_insert,
 # the space check where it passes, and the completeness scan.

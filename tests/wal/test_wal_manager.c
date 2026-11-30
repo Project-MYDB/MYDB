@@ -36,6 +36,15 @@ static void cleanup(void)
     rmdir(TEST_WAL_DIR);
 }
 
+/* init, then stop the bg writer: the tests below read write-step fields.
+ * A step before the stop found nothing to write. */
+static int init_quiet(WalManager *wm)
+{
+    int rc = wal_manager_init(wm, TEST_WAL_DIR, 7);
+    if (rc == MYDB_OK && wal_bg_writer_stop(wm) != MYDB_OK) rc = MYDB_ERR;
+    return rc;
+}
+
 static void test_init_and_shutdown_bring_up_all_subpieces(void)
 {
     printf("\n[test_init_and_shutdown_bring_up_all_subpieces]\n");
@@ -44,8 +53,10 @@ static void test_init_and_shutdown_bring_up_all_subpieces(void)
     WalManager wm;
     memset(&wm, 0, sizeof(wm));
     CHECK(wal_manager_init(&wm, TEST_WAL_DIR, 1) == MYDB_OK,
-          "a single init() call brings up the worker + pool and claims a segment");
-    CHECK(wm.worker.started == 1, "the worker thread was started as part of init()");
+          "a single init() call brings up the background writer + pool and claims a segment");
+    CHECK(wm.bg_writer.started == 1, "the background writer thread was started as part of init()");
+    CHECK(atomic_load(&wm.bg_writer_us) == WAL_BG_WRITER_US && WAL_BG_WRITER_US == 500,
+          "its interval starts at WAL_BG_WRITER_US, 500 us");
     CHECK(wm.curr_slot < WAL_SEGMENT_POOL_SLOTS &&
           wm.pool.slots[wm.curr_slot].header.state == SEG_ACTIVE,
           "init() claimed an active segment into curr_slot");
@@ -56,7 +67,7 @@ static void test_init_and_shutdown_bring_up_all_subpieces(void)
           "on a fresh directory that is segment 0, first record at LSN 24 (V2 rule 6)");
 
     CHECK(wal_manager_shutdown(&wm) == MYDB_OK, "shutdown() succeeds cleanly");
-    CHECK(wm.worker.started == 0, "the worker thread was stopped by shutdown()");
+    CHECK(wm.bg_writer.started == 0, "the background writer thread was stopped by shutdown()");
 
     cleanup();
 }
@@ -72,7 +83,7 @@ static void test_insert_fields(void)
 
     WalManager wm;
     memset(&wm, 0, sizeof(wm));
-    CHECK(wal_manager_init(&wm, TEST_WAL_DIR, 7) == MYDB_OK, "init succeeds");
+    CHECK(init_quiet(&wm) == MYDB_OK, "init succeeds");
 
     CHECK(wm.ring_buf_size == 2048 && wm.ring_frame_mask == 2047 && wm.ctr_mask == 16383,
           "an 8 MB ring: 2048 frames, frame mask 2047, ctr_mask 16383");
@@ -102,7 +113,7 @@ static void test_insert_fields(void)
     /* Same directory again: segment 0 is still ACTIVE, so init resumes
      * it, and with nothing written the end is LSN 0. */
     memset(&wm, 0, sizeof(wm));
-    CHECK(wal_manager_init(&wm, TEST_WAL_DIR, 7) == MYDB_OK &&
+    CHECK(init_quiet(&wm) == MYDB_OK &&
           wm.pool.slots[wm.curr_slot].header.segment_no == 0,
           "a second init in the same directory resumes segment 0");
     CHECK(atomic_load(&wm.current_pos) == 0 && atomic_load(&wm.write_lsn) == 0,
@@ -146,7 +157,7 @@ static void test_resume_positions(void)
     wal_segment_pool_shutdown(&resume_pool);
 
     memset(&wm, 0, sizeof(wm));
-    CHECK(wal_manager_init(&wm, TEST_WAL_DIR, 7) == MYDB_OK && wm.curr_slot == s0,
+    CHECK(init_quiet(&wm) == MYDB_OK && wm.curr_slot == s0,
           "init resumes the log in segment 0's slot");
     CHECK(atomic_load(&wm.write_lsn) == 756 && atomic_load(&wm.current_pos) == 756 - 24,
           "write_lsn = the end (756), current_pos = 732 record bytes before it");
@@ -167,7 +178,7 @@ static void test_resume_positions(void)
     tl_write(&tl, &resume_pool, s0);
     wal_segment_pool_shutdown(&resume_pool);
     memset(&wm, 0, sizeof(wm));
-    CHECK(wal_manager_init(&wm, TEST_WAL_DIR, 7) == MYDB_OK &&
+    CHECK(init_quiet(&wm) == MYDB_OK &&
           atomic_load(&wm.write_lsn) == 4096 && atomic_load(&wm.current_pos) == 4072,
           "an end on a page end: write_lsn 4096, current_pos 4072");
     CHECK(wm.last_ctr_idx == 8 && counters_all_zero_but(&wm, UINT32_MAX) && wm.ring_buf[0] == 0,
@@ -184,7 +195,7 @@ static void test_resume_positions(void)
     tl_write(&tl, &resume_pool, s0);
     wal_segment_pool_shutdown(&resume_pool);
     memset(&wm, 0, sizeof(wm));
-    CHECK(wal_manager_init(&wm, TEST_WAL_DIR, 7) == MYDB_OK &&
+    CHECK(init_quiet(&wm) == MYDB_OK &&
           atomic_load(&wm.write_lsn) == 0 && atomic_load(&wm.current_pos) == 0,
           "an end at offset 24 resumes at the page start: write_lsn 0, current_pos 0");
     CHECK(wm.last_ctr_idx == 0 && counters_all_zero_but(&wm, UINT32_MAX),
@@ -213,7 +224,7 @@ static void test_resume_cuts_the_log(void)
     wal_segment_pool_shutdown(&resume_pool);
 
     memset(&wm, 0, sizeof(wm));
-    CHECK(wal_manager_init(&wm, TEST_WAL_DIR, 7) == MYDB_OK && atomic_load(&wm.write_lsn) == torn,
+    CHECK(init_quiet(&wm) == MYDB_OK && atomic_load(&wm.write_lsn) == torn,
           "the end is the torn record's start");
     uint8_t page[WAL_PAGE_SIZE];
     wal_segment_pool_read_page(&wm.pool, s0, wal_lsn_page(after) + 1, page);
@@ -226,7 +237,7 @@ static void test_resume_cuts_the_log(void)
     wal_manager_shutdown(&wm);
 
     memset(&wm, 0, sizeof(wm));
-    CHECK(wal_manager_init(&wm, TEST_WAL_DIR, 7) == MYDB_OK && atomic_load(&wm.write_lsn) == torn &&
+    CHECK(init_quiet(&wm) == MYDB_OK && atomic_load(&wm.write_lsn) == torn &&
           wm.curr_slot == s0,
           "a second start finds the same end in the same slot");
     wal_manager_shutdown(&wm);
@@ -261,7 +272,7 @@ static void test_resume_in_the_previous_segment(void)
     wal_segment_pool_shutdown(&resume_pool);
 
     memset(&wm, 0, sizeof(wm));
-    CHECK(wal_manager_init(&wm, TEST_WAL_DIR, 7) == MYDB_OK && wm.curr_slot == s0 &&
+    CHECK(init_quiet(&wm) == MYDB_OK && wm.curr_slot == s0 &&
           atomic_load(&wm.write_lsn) == cross,
           "the end is the crossing record's start, in segment 0's slot");
     CHECK(wm.pool.slots[s0].header.state == SEG_ACTIVE, "segment 0 is ACTIVE again (it was DONE)");
