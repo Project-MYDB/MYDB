@@ -1,18 +1,65 @@
-# common_utils — shared helpers every module uses (checksum, file_header,
-# crypto). test_checksum covers CRC-32C.
-add_executable(test_checksum common_utils/test_checksum.c)
-target_link_libraries(test_checksum PRIVATE common_utils)
-add_test(NAME test_checksum COMMAND test_checksum)
+# common_utils modules (common.h, file_header, checksum) — extracted out
+# of storage_engine in WAL Phase 1 since they're system-wide, not
+# storage-specific.
+set(COMMON_UTILS_TEST_MODULES file_header checksum)
+
+foreach(mod ${COMMON_UTILS_TEST_MODULES})
+    add_executable(test_${mod} common_utils/test_${mod}.c)
+    target_link_libraries(test_${mod} PRIVATE common_utils)
+    add_test(NAME test_${mod} COMMAND test_${mod})
+endforeach()
 
 # Pure storage_engine modules (stateless I/O layer).
 set(STORAGE_ONLY_TEST_MODULES
-    disk_manager page buffer_pool btree file_header relation_def)
+    disk_manager page buffer_pool btree relation_def)
 
 foreach(mod ${STORAGE_ONLY_TEST_MODULES})
     add_executable(test_${mod} storage_engine/test_${mod}.c)
     target_link_libraries(test_${mod} PRIVATE storage_engine)
     add_test(NAME test_${mod} COMMAND test_${mod})
 endforeach()
+
+# WAL: record, page and segment header formats and checksums.
+add_executable(test_wal_types wal/test_wal_types.c)
+target_link_libraries(test_wal_types PRIVATE wal)
+add_test(NAME test_wal_types COMMAND test_wal_types)
+
+# wal_segment_pool: the segment files, claiming, I/O, finding and cutting
+# the end of the log. Real files under /tmp.
+add_executable(test_wal_segment_pool wal/test_wal_segment_pool.c)
+target_link_libraries(test_wal_segment_pool PRIVATE wal)
+add_test(NAME test_wal_segment_pool COMMAND test_wal_segment_pool)
+
+# wal_bg_writer: the background thread that writes the ring to the files.
+add_executable(test_wal_bg_writer wal/test_wal_bg_writer.c)
+target_link_libraries(test_wal_bg_writer PRIVATE wal)
+add_test(NAME test_wal_bg_writer COMMAND test_wal_bg_writer)
+
+# wal_insert: block counters, planning and copying pieces, wal_insert,
+# the space check where it passes, and the completeness scan.
+add_executable(test_wal_insert wal/test_wal_insert.c)
+target_link_libraries(test_wal_insert PRIVATE wal)
+add_test(NAME test_wal_insert COMMAND test_wal_insert)
+
+# wal_flush: the write step on real files, the hole wait, the space
+# waiter, log_flush, and concurrent sessions. TIMEOUT: a lost
+# wake-up or a stuck hole would hang.
+add_executable(test_wal_flush wal/test_wal_flush.c)
+target_link_libraries(test_wal_flush PRIVATE wal)
+add_test(NAME test_wal_flush COMMAND test_wal_flush)
+set_tests_properties(test_wal_flush PROPERTIES TIMEOUT 180)
+
+# wal_group_commit_lock (after MariaDB's group_commit_lock). TIMEOUT: a
+# lost wake-up would hang.
+add_executable(test_wal_group_commit_lock wal/test_wal_group_commit_lock.c)
+target_link_libraries(test_wal_group_commit_lock PRIVATE wal)
+add_test(NAME test_wal_group_commit_lock COMMAND test_wal_group_commit_lock)
+set_tests_properties(test_wal_group_commit_lock PROPERTIES TIMEOUT 60)
+
+# wal_manager: init, shutdown, and resuming at the end of the log.
+add_executable(test_wal_manager wal/test_wal_manager.c)
+target_link_libraries(test_wal_manager PRIVATE wal)
+add_test(NAME test_wal_manager COMMAND test_wal_manager)
 
 # Session-state modules that moved to partition_manager in v3.
 # Their test files still live under tests/storage_engine/ (moved with git mv
