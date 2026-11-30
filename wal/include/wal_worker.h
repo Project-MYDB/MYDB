@@ -10,10 +10,12 @@
 #include "wal_segment_pool.h"
 
 /*
- * wal_worker.h — the WAL's background thread. At a rollover the write
- * step asks it to fdatasync the finished segment and goes on without
- * waiting. The worker syncs every requested segment in order, publishes
- * synced_lsn, then tries flush_lock once: if it is free it publishes
+ * wal_worker.h — the WAL's background thread. It starts and stops with
+ * the WalManager, but nothing sends it requests at the moment: the write
+ * step now fdatasyncs a finished segment inline at its rollover (see
+ * wal_flush.c). Given a request, the worker syncs every requested
+ * segment in order, publishes synced_lsn, then tries flush_lock once:
+ * if it is free it publishes
  * flushed_lsn up to there; if a commit leader holds it, that leader
  * publishes instead. It never waits for flush_lock, so a leader that
  * waits for synced_lsn while holding flush_lock cannot deadlock with it.

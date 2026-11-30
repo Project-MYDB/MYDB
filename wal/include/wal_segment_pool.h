@@ -77,7 +77,7 @@ int wal_segment_pool_fdatasync_segment(WalSegmentPool *pool, uint64_t seg);
 
 /* Finishes slot_index's segment: ACTIVE -> DONE with end_lsn and
  * data_pages, header rewritten. No fsync: the caller syncs the file (the
- * write step hands it to the WalWorker). Returns MYDB_ERR if the slot is
+ * write step does it inline at the rollover). Returns MYDB_ERR if the slot is
  * not ACTIVE or the write fails. */
 int wal_segment_pool_mark_done(WalSegmentPool *pool, uint32_t slot_index,
                                uint64_t end_lsn, uint32_t data_pages);

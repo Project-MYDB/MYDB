@@ -44,16 +44,21 @@ void wal_flush_scan(const WalManager *wm, WalScanResult *out);
  *   1. pwrites [write_lsn, end_lsn) in chunks that end at end_lsn, the
  *      ring's end or the segment's end;
  *   2. before a chunk in a segment curr_slot does not hold, marks the old
- *      segment DONE, asks the worker to fdatasync it (no waiting), and
- *      claims the next;
+ *      segment DONE, fdatasyncs it inline (still under write_lock, no
+ *      flush_lock), and claims the next;
  *   3. zeroes the full blocks' counters, never the tail block's;
  *   4. sets last_ctr_idx to the block holding end_lsn;
  *   5. stores write_lsn = end_lsn with release, after the zeroes, so a
- *      copier that sees it sees them too.
- * No fsync of the active segment and no wake-up.
+ *      copier that sees it sees them too;
+ *   6. after a rollover, try-acquires flush_lock (never waits: a commit
+ *      leader holding it may be waiting for write_lock) and, if it gets
+ *      it, moves flushed_lsn to the new segment's start, waking the
+ *      commits that covers.
+ * No fsync of the active segment.
  *
- * Returns MYDB_OK, also with nothing to write. On a failed write returns
- * MYDB_ERR with write_lsn, last_ctr_idx and the counters unchanged. */
+ * Returns MYDB_OK, also with nothing to write. On a failed write or
+ * rollover fdatasync returns MYDB_ERR with write_lsn, last_ctr_idx and
+ * the counters unchanged. */
 int wal_flush_write_chunk(WalManager *wm, WalScanResult *out);
 
 /* For the holder of write_lock: runs the write step until write_lsn >=
@@ -80,11 +85,11 @@ int wal_flush_space_wait(WalManager *wm, uint64_t target);
  * once if already so. Otherwise takes flush_lock (or another leader
  * reaches lsn for it), gets write_lsn past lsn through write_lock, then
  * fdatasyncs the segment holding write_lsn's last byte with only
- * flush_lock held, waits until the worker has synced every segment before
- * it, and releases it with flushed_lsn = that write_lsn: everything
+ * flush_lock held (every segment before it was synced at its rollover),
+ * and releases it with flushed_lsn = that write_lsn: everything
  * written so far, so later commits ride along.
  *
- * Returns MYDB_ERR if a write, its fdatasync or the worker's failed;
+ * Returns MYDB_ERR if a write, a rollover's fdatasync or its own failed;
  * flushed_lsn then stays as it was. */
 int wal_log_flush(WalManager *wm, uint64_t lsn);
 

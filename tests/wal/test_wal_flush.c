@@ -1,4 +1,5 @@
 #include <dirent.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -88,13 +89,6 @@ static bool set_ring(WalManager *wm, uint32_t frames)
     wm->ring_frame_mask = frames - 1;
     wm->ctr_mask        = frames * WAL_FRAME_BLOCKS - 1;
     return true;
-}
-
-/* Polls *v until it reaches want, for up to 2 s. */
-static bool reaches(_Atomic uint64_t *v, uint64_t want)
-{
-    for (int i = 0; i < 2000 && atomic_load(v) < want; i++) usleep(1000);
-    return atomic_load(v) >= want;
 }
 
 /* The byte the stand-in copier puts at lsn; differs between ring passes
@@ -273,9 +267,25 @@ static void test_write_full_ring_and_lazy_rollover(void)
           wal_segment_pool_segment_no(&wm.pool, wm.curr_slot) == 1,
           "curr_slot now holds segment 1, active");
     CHECK(disk_matches(&wm, wm.curr_slot, seg_end, seg_end + 300), "segment 1's first 300 bytes are in its file");
-    CHECK(reaches(&wm.worker.synced_lsn, seg_end) && reaches(&wm.flushed_lsn, seg_end),
-          "the worker syncs segment 0 and, with flush_lock free, publishes flushed_lsn 16 MB");
+    CHECK(atomic_load(&wm.flushed_lsn) == seg_end,
+          "the rollover synced segment 0 inline and, with flush_lock free, moved flushed_lsn to 16 MB");
+    CHECK(atomic_load(&wm.flushed_lsn) <= atomic_load(&wm.write_lsn), "flushed_lsn never passes write_lsn");
+    CHECK(wal_gcl_try_acquire(&wm.flush_lock, seg_end + 1) == WAL_GCL_ACQUIRED,
+          "flush_lock was released again");
+    wal_gcl_release(&wm.flush_lock, seg_end);
+    done(&wm);
 
+    /* The same rollover with a commit leader holding flush_lock: no
+     * waiting and nothing published; the leader moves flushed_lsn. */
+    CHECK(fresh(&wm), "fresh log");
+    CHECK(advance_to(&wm, seg_end - 100), "written up to 100 bytes before segment 0's end");
+    CHECK(wal_gcl_try_acquire(&wm.flush_lock, 1) == WAL_GCL_ACQUIRED, "a stand-in leader holds flush_lock");
+    copy_in(&wm, seg_end - 100, seg_end + 300);
+    reserve_to(&wm, seg_end + 300);
+    CHECK(wal_flush_write_chunk(&wm, &r) == MYDB_OK && atomic_load(&wm.write_lsn) == seg_end + 300,
+          "the rollover's write step finishes without waiting for flush_lock");
+    CHECK(atomic_load(&wm.flushed_lsn) == 0, "flush_lock busy: the rollover published nothing");
+    wal_gcl_release(&wm.flush_lock, 0);
     done(&wm);
 }
 
@@ -391,8 +401,8 @@ static void test_log_flush(void)
           "both locks were released: the next commit writes and syncs 3500");
     done(&wm);
 
-    /* Across a segment's end: the worker syncs the old segment, the
-     * commit syncs the new one and waits for the worker. */
+    /* Across a segment's end: the rollover syncs the old segment inline,
+     * the commit syncs the new one. */
     CHECK(fresh(&wm), "fresh log");
     uint32_t seg0 = wm.curr_slot;
     CHECK(advance_to(&wm, WAL_SEG_SIZE - 100), "written up to 100 bytes before segment 0's end");
@@ -402,19 +412,27 @@ static void test_log_flush(void)
           atomic_load(&wm.flushed_lsn) == WAL_SEG_SIZE + 300 &&
           wm.pool.slots[seg0].header.state == SEG_DONE,
           "a commit across the segment's end: segment 0 DONE, flushed_lsn 16 MB + 300");
-    CHECK(atomic_load(&wm.worker.synced_lsn) >= WAL_SEG_SIZE,
-          "the commit returned only after the worker had synced segment 0");
     done(&wm);
 
-    /* A worker that has failed: the commit that needs it fails too. */
+    /* A failed rollover fdatasync: the commit fails, flushed_lsn and
+     * write_lsn do not pass segment 0. /dev/null takes the pwrites and
+     * the DONE header, but fdatasync on it fails (EINVAL), so only the
+     * rollover's sync fails. */
     CHECK(fresh(&wm), "fresh log");
+    seg0 = wm.curr_slot;
     CHECK(advance_to(&wm, WAL_SEG_SIZE - 100), "written up to 100 bytes before segment 0's end");
-    atomic_store(&wm.worker.io_error, true);         /* it serves no more requests */
+    int seg0_fd  = wm.pool.slots[seg0].fd;
+    int devnull  = open("/dev/null", O_WRONLY);
+    CHECK(devnull >= 0, "opened /dev/null");
+    wm.pool.slots[seg0].fd = devnull;
     copy_in(&wm, WAL_SEG_SIZE - 100, WAL_SEG_SIZE + 300);
     reserve_to(&wm, WAL_SEG_SIZE + 300);
     CHECK(wal_log_flush(&wm, WAL_SEG_SIZE + 300) == MYDB_ERR &&
-          atomic_load(&wm.flushed_lsn) < WAL_SEG_SIZE,
-          "segment 0 never synced: the commit returns MYDB_ERR, flushed_lsn not past it");
+          atomic_load(&wm.flushed_lsn) < WAL_SEG_SIZE &&
+          atomic_load(&wm.write_lsn) <= WAL_SEG_SIZE,
+          "segment 0's sync failed at the rollover: MYDB_ERR, flushed_lsn and write_lsn not past it");
+    wm.pool.slots[seg0].fd = seg0_fd;
+    close(devnull);
     done(&wm);
 }
 
@@ -740,7 +758,7 @@ static void test_space_wait_writes_ring(void)
           "past one ring: the inserts wrote the ring themselves, write_lsn within a ring of the end");
     uint64_t fl = atomic_load(&wm.flushed_lsn);
     CHECK(fl % WAL_SEG_SIZE == 0 && fl <= atomic_load(&wm.write_lsn),
-          "a space waiter never fsyncs: flushed_lsn only at a finished segment's end, from the worker");
+          "a space waiter never fsyncs the active segment: flushed_lsn only at a rollover's segment start");
 
     CHECK(wal_log_flush(&wm, end) == MYDB_OK && atomic_load(&wm.flushed_lsn) == end,
           "one commit at the end writes and syncs the rest");
