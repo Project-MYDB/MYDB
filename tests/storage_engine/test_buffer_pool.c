@@ -2,9 +2,11 @@
 #include <string.h>
 #include <unistd.h>
 #include <assert.h>
+#include <stdlib.h>
 
 #include "buffer_pool.h"
 #include "page.h"
+#include "storage.h"
 
 #define TEST_FILE "/tmp/mydb_test_bp.mydb"
 #define TABLE_ID  0
@@ -173,6 +175,91 @@ static void test_fill_from_frame0(void)
     disk_close(&dm);
 }
 
+/* The LRU order: a hit moves a page to MRU, and the next miss evicts the
+ * least recently used page, skipping pinned ones (T-017). */
+static void test_lru_order(void)
+{
+    printf("\n[test_lru_order]\n");
+    cleanup();
+
+    DiskManager dm;
+    disk_create(&dm, TEST_FILE);
+    for (int i = 0; i < BUFFER_POOL_SIZE + 2; i++) {
+        uint32_t pno;
+        disk_alloc_page(&dm, &pno);   /* pages 1 .. N+2 */
+    }
+
+    static BufferPool bp;
+    bp_init(&bp);
+
+    /* Fill the pool: page i+1 lands in frame i; LRU tail is page 1 */
+    for (int i = 1; i <= BUFFER_POOL_SIZE; i++) {
+        bp_fetch_page(&bp, &dm, TABLE_ID, (uint32_t)i);
+        bp_unpin_page(&bp, TABLE_ID, (uint32_t)i, 0);
+    }
+
+    /* Hit on page 1 moves it to MRU, so page 2 (frame 1) is now LRU */
+    uint8_t *p1 = bp_fetch_page(&bp, &dm, TABLE_ID, 1);
+    CHECK(p1 == bp.pages[0], "hit on page 1 returns frame 0");
+    bp_unpin_page(&bp, TABLE_ID, 1, 0);
+
+    /* Pin page 2, so the next miss must skip it and evict page 3 (frame 2) */
+    bp_fetch_page(&bp, &dm, TABLE_ID, 2);
+    uint8_t *pn1 = bp_fetch_page(&bp, &dm, TABLE_ID, BUFFER_POOL_SIZE + 1);
+    CHECK(pn1 == bp.pages[2], "miss skips pinned page 2 and evicts page 3");
+    bp_unpin_page(&bp, TABLE_ID, BUFFER_POOL_SIZE + 1, 0);
+    bp_unpin_page(&bp, TABLE_ID, 2, 0);
+
+    /* Page 1 was touched, so it survived; page 3 was evicted */
+    CHECK(bp_fetch_page(&bp, &dm, TABLE_ID, 1) == bp.pages[0],
+          "recently used page 1 is still cached");
+    bp_unpin_page(&bp, TABLE_ID, 1, 0);
+
+    /* Page 2 was touched by the pinned fetch, so the LRU page is now page 4
+     * (frame 3) */
+    uint8_t *pn2 = bp_fetch_page(&bp, &dm, TABLE_ID, BUFFER_POOL_SIZE + 2);
+    CHECK(pn2 == bp.pages[3], "next miss evicts page 4, the new LRU");
+    bp_unpin_page(&bp, TABLE_ID, BUFFER_POOL_SIZE + 2, 0);
+
+    /* Walk the list both ways: every frame once, links agree */
+    int n = 0, ok = 1, prev = -1;
+    for (int f = bp.lru.head; f != LRU_LIST_NONE && n <= BUFFER_POOL_SIZE; f = bp.lru.next[f]) {
+        if (bp.lru.prev[f] != prev) ok = 0;
+        prev = f;
+        n++;
+    }
+    CHECK(ok && n == BUFFER_POOL_SIZE && prev == bp.lru.tail,
+          "LRU list holds every frame once, prev/next links agree");
+
+    disk_close(&dm);
+}
+
+/* storage_init on garbage memory (malloc) must still initialise the
+ * engine and its pool, even when the garbage makes `initialized` non-zero
+ * (T-019). */
+static void test_storage_init_on_garbage(void)
+{
+    printf("\n[test_storage_init_on_garbage]\n");
+
+    StorageEngine *se = (StorageEngine *)malloc(sizeof(StorageEngine));
+    assert(se != NULL);
+    memset(se, 0x55, sizeof(*se));   /* what MALLOC_PERTURB_=170 leaves */
+
+    CHECK(storage_init(se) == MYDB_OK, "storage_init succeeds on garbage memory");
+    CHECK(se->initialized == 1 && se->num_open == 0 &&
+          se->last_written_dm == NULL, "engine fields are set");
+
+    int keys_clear = 1;
+    for (int i = 0; i < BUFFER_POOL_SIZE; i++)
+        if (se->bp.keys[i].is_valid || se->bp.keys[i].is_dirty) keys_clear = 0;
+    CHECK(keys_clear && se->bp.num_valid == 0, "buffer pool keys are cleared");
+    CHECK(se->bp.lru.head == BUFFER_POOL_SIZE - 1 && se->bp.lru.tail == 0,
+          "LRU list is set up");
+
+    storage_shutdown(se);
+    free(se);
+}
+
 /* bp_init clears the keys but leaves the page bytes alone (T-015). */
 static void test_init_keeps_page_bytes(void)
 {
@@ -254,7 +341,9 @@ int main(void)
     test_cache_hit();
     test_lru_eviction();
     test_fill_from_frame0();
+    test_lru_order();
     test_init_keeps_page_bytes();
+    test_storage_init_on_garbage();
     test_page0_rejected();
     test_alloc_page();
 

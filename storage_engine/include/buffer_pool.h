@@ -6,6 +6,7 @@
 
 #include "common.h"
 #include "disk_manager.h"
+#include "lru_list.h"
 
 /*
  * buffer_pool.h — LRU page cache
@@ -56,10 +57,12 @@ typedef struct {
     uint8_t      pages[BUFFER_POOL_SIZE][PAGE_SIZE];
     DiskManager *dm[BUFFER_POOL_SIZE]; /* DM for each frame's table — used on flush/evict */
     /*
-     * lru_order[0] = index of the most-recently-used frame (MRU)
-     * lru_order[BUFFER_POOL_SIZE-1] = least-recently-used frame (LRU)
+     * LRU list of frame numbers, a doubly linked list (T-017).
+     * lru.head = most-recently-used frame (MRU)
+     * lru.tail = least-recently-used frame (LRU)
+     * See lru_list.h.
      */
-    int      lru_order[BUFFER_POOL_SIZE];
+    LruList      lru;
     int      num_valid; /* number of frames currently in use */
 } BufferPool;
 

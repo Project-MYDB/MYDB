@@ -32,12 +32,15 @@ extern "C" {
  *   - NOT NULL / UNIQUE validation
  *   - Schema-stat updates (num_rows, num_pages, auto_incr_counter)
  *
- * Usage (called by partition_manager):
- *   StorageEngine se;
- *   storage_init(&se);
- *   storage_set_context(&se, partition_path);   // once, at partition init
- *   storage_insert(&se, rel, row, trx_id, &rid);  // schema rides in rel
- *   storage_shutdown(&se);
+ * Usage (called by partition_manager). A StorageEngine is ~67 MB (the
+ * buffer pool), too big for the stack, so it lives on the heap (in
+ * practice embedded in a calloc'd PartitionCtx):
+ *   StorageEngine *se = malloc(sizeof(StorageEngine));   // or calloc
+ *   storage_init(se);                            // sets every field
+ *   storage_set_context(se, partition_path);     // once, at partition init
+ *   storage_insert(se, rel, row, trx_id, &rid);  // schema rides in rel
+ *   storage_shutdown(se);
+ *   free(se);
  */
 
 /* ------------------------------------------------------------------ */
@@ -86,7 +89,9 @@ struct Row {
 /* ------------------------------------------------------------------ */
 
 /* Initialise the storage engine: zero state, init buffer pool.
- * Call once per PartitionCtx after allocating it. */
+ * Call once per PartitionCtx after allocating it. The memory may hold
+ * garbage (malloc); every field is set here. Calling it again on a live
+ * engine resets it and loses its open tables. */
 int storage_init(StorageEngine *se);
 
 /* Flush all dirty pages and close all open table handles.

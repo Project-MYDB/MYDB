@@ -5,35 +5,10 @@
 /* ------------------------------------------------------------------ */
 /*  LRU list helpers                                                  */
 /*                                                                    */
-/*  lru_order[] stores frame indices. Index 0 = MRU, last = LRU.      */
-/*  Moving a frame to MRU: shift everything left one step.            */
+/*  bp->lru is a doubly linked list of frame numbers (lru_list.h):    */
+/*  lru.head = MRU, lru.tail = LRU. Moving a frame to MRU is a few    */
+/*  writes instead of a walk and a shift of the whole array (T-017).  */
 /* ------------------------------------------------------------------ */
-
-/* Move frame_idx to the front (MRU position) of the LRU list. */
-static void lru_touch(BufferPool *bp, int frame_idx)
-{
-    /* Find where frame_idx currently sits */
-    int pos = -1;
-    for (int i = 0; i < BUFFER_POOL_SIZE; i++) {
-        if (bp->lru_order[i] == frame_idx) { pos = i; break; }
-    }
-    if (pos <= 0) return; /* already MRU or not found */
-
-    /* Shift everything before pos one step to the right */
-    for (int i = pos; i > 0; i--)
-        bp->lru_order[i] = bp->lru_order[i - 1];
-
-    bp->lru_order[0] = frame_idx;
-}
-
-/* Add a newly-used frame to the front of the LRU list.
- static void lru_add(BufferPool *bp, int frame_idx)
- {
-    Shift everyone right to make room at index 0
-    for (int i = BUFFER_POOL_SIZE - 1; i > 0; i--)
-        bp->lru_order[i] = bp->lru_order[i - 1];
-    bp->lru_order[0] = frame_idx;
-} */
 
 /*
  * Find a victim frame for eviction: scan from the LRU end toward MRU,
@@ -41,8 +16,7 @@ static void lru_touch(BufferPool *bp, int frame_idx)
  */
 static int lru_find_victim(BufferPool *bp)
 {
-    for (int i = BUFFER_POOL_SIZE - 1; i >= 0; i--) {
-        int fi = bp->lru_order[i];
+    for (int fi = bp->lru.tail; fi != LRU_LIST_NONE; fi = bp->lru.prev[fi]) {
         if (!bp->keys[fi].is_valid) return fi;       /* empty frame */
         if (bp->keys[fi].pin_count == 0) return fi;  /* unpinned */
     }
@@ -80,14 +54,15 @@ void bp_init(BufferPool *bp)
     bp->num_valid = 0;
 
     /*
-     * Initialise LRU list back to front: N-1, N-2, ..., 0.
-     * lru_find_victim() takes frames from the back of this list, so new
+     * Initialise LRU list back to front: head N-1, N-2, ..., tail 0.
+     * lru_find_victim() takes frames from the tail of this list, so new
      * pages land in frame 0, 1, 2, ... in order. find_frame() also walks
      * from frame 0, so a lookup only walks the frames in use instead of
      * every empty frame first (T-014).
      */
-    for (int i = 0; i < BUFFER_POOL_SIZE; i++)
-        bp->lru_order[i] = BUFFER_POOL_SIZE - 1 - i;
+    lru_list_init(&bp->lru);
+    for (int f = 0; f < BUFFER_POOL_SIZE; f++)
+        lru_list_push_front(&bp->lru, f);
 }
 
 uint8_t *bp_fetch_page(BufferPool *bp, DiskManager *dm,
@@ -100,7 +75,7 @@ uint8_t *bp_fetch_page(BufferPool *bp, DiskManager *dm,
     int fi = find_frame(bp, table_id, page_no);
     if (fi >= 0) {
         bp->keys[fi].pin_count++;
-        lru_touch(bp, fi);
+        lru_list_move_to_front(&bp->lru, fi);
         return bp->pages[fi];
     }
 
@@ -144,7 +119,7 @@ uint8_t *bp_fetch_page(BufferPool *bp, DiskManager *dm,
     bp->dm[victim] = dm;
 
     if (bp->num_valid < BUFFER_POOL_SIZE) bp->num_valid++;
-    lru_touch(bp, victim);   /* promotes victim to MRU */
+    lru_list_move_to_front(&bp->lru, victim);   /* promotes victim to MRU */
 
     return bp->pages[victim];
 }

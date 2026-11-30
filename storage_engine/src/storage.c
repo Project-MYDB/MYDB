@@ -331,7 +331,9 @@ static void record_get_pk(const uint8_t *rec, DataType pk_type, Value *out_pk)
 int storage_init(StorageEngine *se)
 {
     if (!se) return MYDB_ERR;
-    if (se->initialized) return MYDB_OK;
+    /* No "already initialised" check here: on fresh malloc'd memory
+     * se->initialized is garbage, and a non-zero value made this return
+     * without initialising anything (T-019). Callers call this once. */
 
     /*
      * Zero every field except the buffer pool. A memset over the whole
