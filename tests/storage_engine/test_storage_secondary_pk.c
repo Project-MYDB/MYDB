@@ -115,9 +115,10 @@ static int rid_of(StorageEngine *se, RelationDef *rel, int id, RID *out)
 
 static int delete_id(StorageEngine *se, RelationDef *rel, int id)
 {
-    RID rid;
-    if (!rid_of(se, rel, id, &rid)) return MYDB_ERR;
-    return storage_delete(se, rel, rid);
+    Value k; memset(&k, 0, sizeof(k));
+    k.type = TYPE_INT; k.v.int_val = id;
+    RID no_rid = { INVALID_PAGE, 0 };
+    return storage_delete(se, rel, &k, no_rid);
 }
 
 /* id of the row the index returns for code, or -1 if none */

@@ -17,6 +17,7 @@
 #include <cstring>
 #include <cstdio>
 #include <ctime>
+#include <vector>
 
 /* ======================================================================
  * INSERT
@@ -439,6 +440,52 @@ int exec_update(ExecContext *ectx,
  * DELETE
  * ====================================================================== */
 
+/*
+ * DELETE through a cursor (PK range, secondary index, full scan).
+ *
+ * Deleting a row shifts the slots after it on its page, and the cursor
+ * remembers its place as a slot number, so deleting while the cursor is
+ * open skips rows. So the matching rows are collected first, the cursor
+ * is closed, and only then are they deleted, each by its PK. The saved
+ * rid is only a hint for pm_delete: after earlier deletes it can be
+ * stale, and the row is then found by its PK.
+ *
+ * Closes cur. Returns MYDB_OK, or the first error with its message in out.
+ */
+static int delete_collected(ExecContext *ectx, const DeleteStatement *s,
+                            RelationDef *rel, Cursor *cur,
+                            size_t *naffected, char *out, size_t cap)
+{
+    struct Match { Value pk; RID rid; };
+    std::vector<Match> matches;
+
+    Row *row;
+    while ((row = cursor_next(cur)) != NULL) {
+        if (!where_matches(s->where_clause.get(), rel, row)) continue;
+        matches.push_back({ row->cols[rel->pk_col_idx], row->rid });
+    }
+    cursor_close(cur);
+
+    /* Delete in reverse order. Deleting the row in slot k shifts only the
+     * slots after k on that page, and those rows were already deleted, so
+     * every saved rid still points at its row and pm_delete needs no tree
+     * search. This holds for the PK-order scans (range, full); in an index
+     * scan the rows come in index order, so a rid can still be stale, and
+     * the row is then found by its PK. */
+    for (auto it = matches.rbegin(); it != matches.rend(); ++it) {
+        Match &m = *it;
+        int rc = pm_delete(ectx->partition, rel, &m.pk, m.rid);
+        /* already removed by a cascade on a table that references itself */
+        if (rc == MYDB_ERR_NOT_FOUND) continue;
+        if (rc != MYDB_OK) {
+            format_error(rc, out, cap, s->table_name.c_str());
+            return rc;
+        }
+        (*naffected)++;
+    }
+    return MYDB_OK;
+}
+
 int exec_delete(ExecContext *ectx,
                 const DeleteStatement *s,
                 char *out, size_t cap)
@@ -491,8 +538,8 @@ int exec_delete(ExecContext *ectx,
     case AP_GET_PK: {
         Row *row = pm_get_by_pk(ectx->partition, rel, &ap.key);
         if (row && where_matches(s->where_clause.get(), rel, row)) {
-            RID rid = row->rid;
-            rc = pm_delete(ectx->partition, rel, rid);
+            rc = pm_delete(ectx->partition, rel,
+                           &row->cols[rel->pk_col_idx], row->rid);
             if (rc == MYDB_OK) naffected++;
             else format_error(rc, out, cap, s->table_name.c_str());
         }
@@ -502,8 +549,8 @@ int exec_delete(ExecContext *ectx,
     case AP_GET_INDEX: {
         Row *row = pm_get_by_index(ectx->partition, rel, ap.col_idx, &ap.key);
         if (row && where_matches(s->where_clause.get(), rel, row)) {
-            RID rid = row->rid;
-            rc = pm_delete(ectx->partition, rel, rid);
+            rc = pm_delete(ectx->partition, rel,
+                           &row->cols[rel->pk_col_idx], row->rid);
             if (rc == MYDB_OK) naffected++;
             else format_error(rc, out, cap, s->table_name.c_str());
         }
@@ -512,58 +559,19 @@ int exec_delete(ExecContext *ectx,
 
     case AP_SCAN_FROM: {
         Cursor *cur = pm_scan_from(ectx->partition, rel, &ap.key);
-        if (cur) {
-            Row *row;
-            while ((row = cursor_next(cur)) != NULL) {
-                if (!where_matches(s->where_clause.get(), rel, row)) continue;
-                RID rid = row->rid;
-                rc = pm_delete(ectx->partition, rel, rid);
-                if (rc != MYDB_OK) {
-                    format_error(rc, out, cap, s->table_name.c_str());
-                    break;
-                }
-                naffected++;
-            }
-            cursor_close(cur);
-        }
+        if (cur) rc = delete_collected(ectx, s, rel, cur, &naffected, out, cap);
         break;
     }
 
     case AP_SCAN_BY_INDEX: {
         Cursor *cur = pm_scan_by_index(ectx->partition, rel, ap.col_idx, &ap.key);
-        if (cur) {
-            Row *row;
-            while ((row = cursor_next(cur)) != NULL) {
-                if (!where_matches(s->where_clause.get(), rel, row)) continue;
-                RID rid = row->rid;
-                rc = pm_delete(ectx->partition, rel, rid);
-                if (rc != MYDB_OK) {
-                    format_error(rc, out, cap, s->table_name.c_str());
-                    break;
-                }
-                naffected++;
-            }
-            cursor_close(cur);
-        }
+        if (cur) rc = delete_collected(ectx, s, rel, cur, &naffected, out, cap);
         break;
     }
 
     default: {
         Cursor *cur = pm_scan(ectx->partition, rel);
-        if (cur) {
-            Row *row;
-            while ((row = cursor_next(cur)) != NULL) {
-                if (!where_matches(s->where_clause.get(), rel, row)) continue;
-                RID rid = row->rid;
-                rc = pm_delete(ectx->partition, rel, rid);
-                if (rc != MYDB_OK) {
-                    format_error(rc, out, cap, s->table_name.c_str());
-                    break;
-                }
-                naffected++;
-            }
-            cursor_close(cur);
-        }
+        if (cur) rc = delete_collected(ectx, s, rel, cur, &naffected, out, cap);
         break;
     }
     }

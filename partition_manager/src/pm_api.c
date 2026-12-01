@@ -318,20 +318,26 @@ static int fk_apply_on_delete(PartitionCtx *ctx,
                 continue;
             }
 
-            /* ---- CASCADE / SET_NULL: collect matching RIDs first,
+            /* ---- CASCADE / SET_NULL: collect the matching rows first,
              *     then apply the action outside the scan loop to avoid
              *     cursor invalidation while the table is being mutated.
+             *
+             *     Each row is kept by its PK; its rid is only a hint.
+             *     Deleting one row shifts the slots after it on the same
+             *     page, so a saved rid can point at another row by the
+             *     time it is used. The PK cannot.
              *
              *     Heap-allocated growing array — no arbitrary row cap.
              *     Starts at 64, doubles on overflow.  Freed before every
              *     exit from this iteration. ---- */
-            int   rid_cap = 64;
-            int   nfound  = 0;
-            RID  *rids    = (RID *)malloc((size_t)rid_cap * sizeof(RID));
-            if (!rids) { rc_i = MYDB_ERR; break; }
+            typedef struct { Value pk; RID rid; } RowRef;
+            int     ref_cap = 64;
+            int     nfound  = 0;
+            RowRef *refs    = (RowRef *)malloc((size_t)ref_cap * sizeof(RowRef));
+            if (!refs) { rc_i = MYDB_ERR; break; }
 
             Cursor *cur = storage_scan(&ctx->storage, ref_rel);
-            if (!cur) { free(rids); rc_i = MYDB_ERR; break; }
+            if (!cur) { free(refs); rc_i = MYDB_ERR; break; }
 
             Row *row;
             int  collect_err = 0;
@@ -339,39 +345,45 @@ static int fk_apply_on_delete(PartitionCtx *ctx,
                 if (value_compare(&row->cols[fk_col], pk_val) != 0) continue;
 
                 /* Grow the array if full */
-                if (nfound == rid_cap) {
-                    rid_cap *= 2;
-                    RID *tmp = (RID *)realloc(rids,
-                                              (size_t)rid_cap * sizeof(RID));
+                if (nfound == ref_cap) {
+                    ref_cap *= 2;
+                    RowRef *tmp = (RowRef *)realloc(refs,
+                                                    (size_t)ref_cap * sizeof(RowRef));
                     if (!tmp) { collect_err = 1; break; }
-                    rids = tmp;
+                    refs = tmp;
                 }
-                rids[nfound++] = row->rid;
+                refs[nfound].pk   = row->cols[ref_rel->pk_col_idx];
+                refs[nfound].rid  = row->rid;
+                nfound++;
             }
             cursor_close(cur);
-            if (collect_err) { free(rids); rc_i = MYDB_ERR; break; }
+            if (collect_err) { free(refs); rc_i = MYDB_ERR; break; }
 
-            /* Apply the action for every collected RID. */
+            /* Apply the action for every collected row. A row that is
+             * gone was already removed by a deeper cascade (a table that
+             * references itself), so it is skipped, not an error. */
             int fk_rc = MYDB_OK;
             for (int k = 0; k < nfound; k++) {
                 if (action == FK_ON_DELETE_CASCADE) {
                     /* Recursive: pm_delete may itself cascade further */
-                    fk_rc = pm_delete(ctx, ref_rel, rids[k]);
+                    fk_rc = pm_delete(ctx, ref_rel, &refs[k].pk, refs[k].rid);
+                    if (fk_rc == MYDB_ERR_NOT_FOUND) fk_rc = MYDB_OK;
                     if (fk_rc != MYDB_OK) break;
                 } else {
-                    /* SET_NULL: re-fetch the row, zero the FK column, update */
-                    Row *old_row = storage_get_by_rid(&ctx->storage,
-                                                       ref_rel, rids[k]);
-                    if (!old_row) { fk_rc = MYDB_ERR; break; }
+                    /* SET_NULL: re-fetch the row by PK, so its rid is
+                     * where the row is now, zero the FK column, update */
+                    Row *old_row = storage_get_by_pk(&ctx->storage,
+                                                      ref_rel, &refs[k].pk);
+                    if (!old_row) continue;   /* already gone, see above */
 
                     Row updated_row = *old_row;   /* copy */
                     updated_row.cols[fk_col].is_null = 1;
 
-                    fk_rc = pm_update(ctx, ref_rel, rids[k], &updated_row);
+                    fk_rc = pm_update(ctx, ref_rel, updated_row.rid, &updated_row);
                     if (fk_rc != MYDB_OK) break;
                 }
             }
-            free(rids);
+            free(refs);
             if (fk_rc != MYDB_OK) { rc_i = fk_rc; break; }
         }
 
@@ -917,9 +929,9 @@ done:
 /*  DML — DELETE                                                        */
 /* ------------------------------------------------------------------ */
 
-int pm_delete(PartitionCtx *ctx, RelationDef *rel, RID rid)
+int pm_delete(PartitionCtx *ctx, RelationDef *rel, Value *pk, RID rid)
 {
-    if (!ctx || !rel) return MYDB_ERR;
+    if (!ctx || !rel || !pk) return MYDB_ERR;
 
     /* Phase 2: genuine pin, held for the whole function, released once at
      * the single exit point below. */
@@ -929,14 +941,10 @@ int pm_delete(PartitionCtx *ctx, RelationDef *rel, RID rid)
     int auto_txn = autocommit_begin(ctx);
     int rc;
 
-    /* Read the row to get its PK for FK referential integrity checks. */
-    Row *old_row = storage_get_by_rid(&ctx->storage, r, rid);
-    if (!old_row) {
-        autocommit_end(ctx, auto_txn, MYDB_ERR);
-        rc = MYDB_ERR;
-        goto done;
-    }
-    Value pk_val = old_row->cols[r->pk_col_idx];
+    /* Own copy of the PK: the caller's pk often points into a Row that
+     * storage reuses (storage_get_by_pk's static Row), and the FK work
+     * below makes more storage calls. */
+    Value pk_val = *pk;
 
     /* FK referential integrity — apply ON DELETE action (RESTRICT / CASCADE
      * / SET_NULL) for every FK that references this row. */
@@ -949,7 +957,10 @@ int pm_delete(PartitionCtx *ctx, RelationDef *rel, RID rid)
         }
     }
 
-    rc = storage_delete(&ctx->storage, r, rid);
+    /* Runs after the FK work on purpose: a cascade into this same table
+     * can move this row's slot. storage_delete checks the rid and
+     * searches by PK if the slot moved. */
+    rc = storage_delete(&ctx->storage, r, &pk_val, rid);
 
     if (rc == MYDB_OK) {
         SchemaFile *sf = pctx_active_schema(ctx);

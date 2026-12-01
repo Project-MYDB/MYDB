@@ -1,6 +1,7 @@
 #include "storage.h"
 #include "page.h"
 
+#include <assert.h>
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -693,37 +694,102 @@ int storage_insert(StorageEngine *se, RelationDef *rel,
 /*  This function performs the pure B+ tree deletion.                  */
 /* ------------------------------------------------------------------ */
 
-int storage_delete(StorageEngine *se, RelationDef *rel, RID rid)
+/*
+ * Order of the steps, chosen so a failure leaves the least harm (there is
+ * no undo before WAL):
+ *   1. find the row (rid as a hint, or search) and pin its page: nothing is changed
+ *      yet, so a failure here returns with the table untouched.
+ *   2. copy the row out: the secondary entries need its column values.
+ *   3. delete the secondary entries. A failure here leaves an entry with
+ *      no row, which readers can see and skip. Deleting the row first is
+ *      never the other way round: a row with a missing entry is invisible
+ *      to index lookups and lets a UNIQUE duplicate in.
+ *   4. remove the clustered slot. The page is pinned and the slot was
+ *      checked in step 1, so this step cannot fail.
+ */
+int storage_delete(StorageEngine *se, RelationDef *rel, Value *pk, RID rid)
 {
-    if (!se || !se->initialized || !rel) return MYDB_ERR;
+    if (!se || !se->initialized || !rel || !pk) return MYDB_ERR;
 
     OpenTable *ot = open_table(se, rel);
     if (!ot) return MYDB_ERR;
 
-    uint8_t  rec[PAGE_SIZE];
-    uint16_t rec_len;
-    if (read_record_by_rid(se, ot, rid, rec, &rec_len) != MYDB_OK)
-        return MYDB_ERR;
+    /* 1. find the row and pin its page.
+     *
+     * rid is only a hint: a slot moves when its page changes. It is used
+     * if that slot still holds pk, otherwise the row is found by a search.
+     * The page must be a clustered leaf (PAGE_TYPE_DATA): page 0, internal
+     * pages and secondary leaves live in the same file. A PK is unique in
+     * the clustered tree, so a leaf slot holding it is this row. */
+    RID      pos  = rid;
+    uint8_t *page = NULL;
+    uint16_t data_off, data_sz;
 
-    Value pk_val;
-    record_get_pk(rec, rel->columns[rel->pk_col_idx].type, &pk_val);
+    if (rid.page_no != INVALID_PAGE && rid.page_no != 0 &&
+        rid.page_no < ot->dm.num_pages) {
+        page = bp_fetch_page(&se->bp, &ot->dm, ot->id, rid.page_no);
+        int still_here = 0;
+        if (page) {
+            PageHeader hdr;
+            page_read_header(page, &hdr);
+            if (hdr.page_type == PAGE_TYPE_DATA &&
+                page_get_record(page, rid.slot_no, &data_off, &data_sz) == MYDB_OK) {
+                Value pk_at_rid;
+                record_get_pk(page + data_off,
+                              rel->columns[rel->pk_col_idx].type, &pk_at_rid);
+                still_here = (value_compare(&pk_at_rid, pk) == 0);
+            }
+            if (!still_here) {
+                bp_unpin_page(&se->bp, ot->id, rid.page_no, 0);
+                page = NULL;
+            }
+        }
+    }
 
-    uint16_t klen = ((uint16_t)rec[0] << 8) | rec[1];
-    uint16_t voff = 2 + klen + 2;
+    if (!page) {
+        BTreeSearchResult res;
+        if (btree_search(&ot->clustered, pk, &res) != MYDB_OK) return MYDB_ERR;
+        if (!res.found) return MYDB_ERR_NOT_FOUND;
+        pos.page_no = res.page_no;
+        pos.slot_no = res.slot_no;
+
+        page = bp_fetch_page(&se->bp, &ot->dm, ot->id, pos.page_no);
+        if (!page) return MYDB_ERR;
+        if (page_get_record(page, pos.slot_no, &data_off, &data_sz) != MYDB_OK) {
+            bp_unpin_page(&se->bp, ot->id, pos.page_no, 0);
+            return MYDB_ERR;
+        }
+    }
+
+    /* 2. copy the row out */
+    const uint8_t *rec  = page + data_off;
+    uint16_t       klen = ((uint16_t)rec[0] << 8) | rec[1];
+    uint16_t       voff = 2 + klen + 2;
     Row row;
     memset(&row, 0, sizeof(row));
-    deserialize_row_value(rec + voff, rec_len - voff, rel, &row);
+    deserialize_row_value(rec + voff, data_sz - voff, rel, &row);
 
+    /* 3. delete the secondary entries. An entry already gone counts as
+     * deleted. On a real failure the rest are still tried and the row is
+     * still removed, so only entries with no row can be left behind. */
+    int rc = MYDB_OK;
     for (int i = 0; i < rel->num_secondary_indexes; i++) {
         int ci = rel->secondary_col_idx[i];
         /* a NULL has no index entry; deleting "its" key would remove
          * another row's entry for 0 (T-035) */
         if (row.cols[ci].is_null) continue;
         /* this row's entry only: (value, PK) (T-036) */
-        btree_delete(&ot->secondary[i], &row.cols[ci], &pk_val);
+        int rc_i = btree_delete(&ot->secondary[i], &row.cols[ci], pk);
+        if (rc_i != MYDB_OK && rc_i != MYDB_ERR_NOT_FOUND) rc = rc_i;
     }
 
-    return btree_delete(&ot->clustered, &pk_val, NULL);
+    /* 4. remove the clustered slot (cannot fail: page pinned, slot checked) */
+    int del_rc = page_delete_record(page, pos.slot_no);
+    assert(del_rc == MYDB_OK);
+    (void)del_rc;
+    bp_unpin_page(&se->bp, ot->id, pos.page_no, 1);
+
+    return rc;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1041,22 +1107,35 @@ Row *cursor_next(Cursor *cur)
      *         secondary record: [klen:2BE][key][pk]
      * Step 2: parse the PK out of the secondary record.
      * Step 3: fetch the full row from the clustered index by that PK.
+     *
+     * An entry whose row is gone is skipped, not treated as the end of
+     * the scan. storage_delete can leave one behind when a secondary
+     * delete fails (it still removes the row, see there).
      */
-    uint16_t sec_len;
-    if (btree_cursor_next(&sc->btree_cur, sc->rec_buf, &sec_len) != MYDB_OK)
-        return NULL;
+    for (;;) {
+        uint16_t sec_len;
+        if (btree_cursor_next(&sc->btree_cur, sc->rec_buf, &sec_len) != MYDB_OK)
+            return NULL;
 
-    Value pk;
-    int ci = sc->rel->secondary_col_idx[sc->sec_idx];
-    secondary_record_get_pk(sc->rec_buf, sc->rel->columns[ci].type,
-                            sc->rel->columns[sc->rel->pk_col_idx].type, &pk);
+        Value pk;
+        int ci = sc->rel->secondary_col_idx[sc->sec_idx];
+        secondary_record_get_pk(sc->rec_buf, sc->rel->columns[ci].type,
+                                sc->rel->columns[sc->rel->pk_col_idx].type, &pk);
 
-    /* storage_get_by_pk returns its own static Row; copy it into the
-     * cursor so the row stays valid until the next cursor_next. */
-    Row *r = storage_get_by_pk(sc->se, sc->rel, &pk);
-    if (!r) return NULL;
-    sc->current_row = *r;
-    return &sc->current_row;
+        /* storage_get_by_pk returns its own static Row; copy it into the
+         * cursor so the row stays valid until the next cursor_next. */
+        Row *r = storage_get_by_pk(sc->se, sc->rel, &pk);
+        if (r) {
+            sc->current_row = *r;
+            return &sc->current_row;
+        }
+
+        /* NULL is either "no such row" or a read error. Only the first
+         * is skipped; on an error the scan stops as before. */
+        BTreeSearchResult res;
+        if (btree_search(&sc->ot->clustered, &pk, &res) != MYDB_OK || res.found)
+            return NULL;
+    }
 }
 
 void cursor_close(Cursor *cur)

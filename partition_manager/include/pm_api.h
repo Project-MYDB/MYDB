@@ -76,10 +76,13 @@ int pm_insert(PartitionCtx *ctx, RelationDef *rel, Row *row);
  * NOT NULL check, FK check, auto-commit, storage_update, quota. */
 int pm_update(PartitionCtx *ctx, RelationDef *rel, RID rid, Row *new_row);
 
-/* Delete the row at rid.
+/* Delete the row whose primary key is pk.
+ * rid is where the caller last saw the row (row->rid), used only as a
+ * hint: it saves a tree search when the row has not moved. Pass { INVALID_PAGE, 0 } for none.
  * FK ON DELETE check (RESTRICT / CASCADE / SET_NULL), auto-commit,
- * storage_delete, schema_bump_relation_rows. */
-int pm_delete(PartitionCtx *ctx, RelationDef *rel, RID rid);
+ * storage_delete, schema_bump_relation_rows.
+ * Returns MYDB_ERR_NOT_FOUND if no row has that key. */
+int pm_delete(PartitionCtx *ctx, RelationDef *rel, Value *pk, RID rid);
 
 /* ------------------------------------------------------------------ */
 /*  DQL                                                                 */

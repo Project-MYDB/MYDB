@@ -140,7 +140,9 @@ static void test_null_in_unique_index(void)
 
     /* delete a NULL row (the last row, so no other slot shifts) */
     RID rid4;
-    CHECK(rid_of(se, &rel, 4, &rid4) && storage_delete(se, &rel, rid4) == MYDB_OK,
+    Value pk4; memset(&pk4, 0, sizeof(pk4));
+    pk4.type = TYPE_INT; pk4.v.int_val = 4;
+    CHECK(rid_of(se, &rel, 4, &rid4) && storage_delete(se, &rel, &pk4, rid4) == MYDB_OK,
           "delete row 4 (code NULL)");
     CHECK(id_by_code(se, &rel, 0) == 1,
           "deleting a NULL row does not remove the entry for code 0");

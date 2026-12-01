@@ -158,7 +158,14 @@ int storage_add_index(StorageEngine *se, RelationDef *rel, int col_idx);
 int storage_insert(StorageEngine *se, RelationDef *rel,
                    Row *row, uint64_t trx_id, RID *rid_out);
 
-int storage_delete(StorageEngine *se, RelationDef *rel, RID rid);
+/* Delete the row whose primary key is pk.
+ * rid is where the caller last saw the row (row->rid), used only as a
+ * hint: if that slot still holds pk it saves a search, otherwise the row
+ * is found by a search. Pass { INVALID_PAGE, 0 } for no hint.
+ * Returns MYDB_ERR_NOT_FOUND if no row has that key. If deleting a
+ * secondary entry fails, the row is still deleted and the error is
+ * returned (an entry with no row is left, which readers skip). */
+int storage_delete(StorageEngine *se, RelationDef *rel, Value *pk, RID rid);
 
 int storage_update(StorageEngine *se, RelationDef *rel,
                    RID rid, Row *new_row, uint64_t trx_id);

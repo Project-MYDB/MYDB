@@ -11,7 +11,8 @@ endforeach()
 
 # Pure storage_engine modules (stateless I/O layer).
 set(STORAGE_ONLY_TEST_MODULES
-    disk_manager page lru_list bp_page_hash buffer_pool btree relation_def storage_null_index storage_secondary_pk)
+    disk_manager page lru_list bp_page_hash buffer_pool btree relation_def storage_null_index storage_secondary_pk
+    storage_delete)
 
 foreach(mod ${STORAGE_ONLY_TEST_MODULES})
     add_executable(test_${mod} storage_engine/test_${mod}.c)
@@ -115,3 +116,10 @@ add_test(NAME test_join_order COMMAND test_join_order)
 add_executable(test_joins execution_engine/test_joins.cpp)
 target_link_libraries(test_joins PRIVATE engine)
 add_test(NAME test_joins COMMAND test_joins)
+
+# DELETE: range, secondary index, full scan, point, FK cascade/SET NULL/
+# RESTRICT, on tables of several pages (rows are deleted by PK, a cursor's
+# matches are collected before deleting; review finding 1, 2026-12-01).
+add_executable(test_delete execution_engine/test_delete.cpp)
+target_link_libraries(test_delete PRIVATE engine)
+add_test(NAME test_delete COMMAND test_delete)
