@@ -27,7 +27,7 @@ static void setup(void)
     unlink(TEST_FILE);
     disk_create(&dm, TEST_FILE);
     bp_init(&bp);
-    btree_init(&bt, &bp, &dm, TABLE_ID, INVALID_PAGE, TYPE_INT, 0);
+    btree_init(&bt, &bp, &dm, TABLE_ID, INVALID_PAGE, TYPE_INT, TYPE_INT, 0);
 }
 
 static void teardown(void)
@@ -99,7 +99,7 @@ static void test_delete(void)
     rlen = make_record(10, "ten", rec);
     btree_insert(&bt, &k, rec, rlen, &rid);
 
-    CHECK(btree_delete(&bt, &k) == MYDB_OK, "delete key 10");
+    CHECK(btree_delete(&bt, &k, NULL) == MYDB_OK, "delete key 10");
 
     BTreeSearchResult res;
     btree_search(&bt, &k, &res);
@@ -107,7 +107,7 @@ static void test_delete(void)
 
     /* Delete non-existent key */
     k.v.int_val = 999;
-    CHECK(btree_delete(&bt, &k) == MYDB_ERR_NOT_FOUND, "delete missing key fails");
+    CHECK(btree_delete(&bt, &k, NULL) == MYDB_ERR_NOT_FOUND, "delete missing key fails");
 
     teardown();
 }
@@ -216,7 +216,7 @@ static void test_varchar_key(void)
     unlink(TEST_FILE);
     disk_create(&dm, TEST_FILE);
     bp_init(&bp);
-    btree_init(&bt, &bp, &dm, TABLE_ID, INVALID_PAGE, TYPE_VARCHAR, 0);
+    btree_init(&bt, &bp, &dm, TABLE_ID, INVALID_PAGE, TYPE_VARCHAR, TYPE_VARCHAR, 0);
 
     Value k; k.type = TYPE_VARCHAR; k.is_null = 0;
     uint8_t rec[64]; RID rid;
@@ -413,37 +413,157 @@ static void test_binary_search_matches_linear(void)
     teardown();
 }
 
-/* Non-unique secondary index: equal keys sit next to each other and the
- * search must land on the FIRST of them, as the linear scan did. */
+/*
+ * Non-unique secondary index entries: [klen][column key][PK], ordered by
+ * (key, PK) (T-036). make_sec_record builds one; sec_key / sec_pk read
+ * the two INT parts back.
+ */
+static uint16_t make_sec_record(int key, int pk, uint8_t *out)
+{
+    Value kv; kv.type = TYPE_INT; kv.is_null = 0; kv.v.int_val = key;
+    Value pv; pv.type = TYPE_INT; pv.is_null = 0; pv.v.int_val = pk;
+    uint16_t klen = btree_key_encode(&kv, out + 2);
+    klen = (uint16_t)(klen + btree_key_encode(&pv, out + 2 + klen));
+    out[0] = (uint8_t)(klen >> 8); out[1] = (uint8_t)klen;
+    return (uint16_t)(2 + klen);
+}
+
+static int sec_key(const uint8_t *rec)
+{
+    Value v; btree_key_decode(rec + 2, 4, TYPE_INT, &v);
+    return v.v.int_val;
+}
+
+static int sec_pk(const uint8_t *rec)
+{
+    Value v; btree_key_decode(rec + 6, 4, TYPE_INT, &v);
+    return v.v.int_val;
+}
+
+static int sec_insert(int key, int pk)
+{
+    uint8_t rec[64]; uint16_t rlen = make_sec_record(key, pk, rec);
+    Value kv; kv.type = TYPE_INT; kv.is_null = 0; kv.v.int_val = key;
+    return btree_insert(&bt, &kv, rec, rlen, NULL);
+}
+
+/* Key and PK of the entry a search result points to; 0 if none there. */
+static int entry_at(BTreeSearchResult r, int *key, int *pk)
+{
+    uint8_t *page = bp_fetch_page(&bp, &dm, TABLE_ID, r.page_no);
+    if (!page) return 0;
+    uint16_t doff, dsz;
+    int ok = (page_get_record(page, r.slot_no, &doff, &dsz) == MYDB_OK);
+    if (ok) { *key = sec_key(page + doff); *pk = sec_pk(page + doff); }
+    bp_unpin_page(&bp, TABLE_ID, r.page_no, 0);
+    return ok;
+}
+
+/* Count entries with key `key` from a cursor opened at it; check they
+ * come in PK order. */
+static int count_from(int key, int *pk_ordered)
+{
+    Value kv; kv.type = TYPE_INT; kv.is_null = 0; kv.v.int_val = key;
+    Cursor c;
+    if (btree_cursor_open_at(&bt, &kv, &c) != MYDB_OK) return -1;
+    uint8_t rec[PAGE_SIZE]; uint16_t rlen;
+    int n = 0, last_pk = INT32_MIN;
+    *pk_ordered = 1;
+    while (btree_cursor_next(&c, rec, &rlen) == MYDB_OK && sec_key(rec) == key) {
+        if (sec_pk(rec) <= last_pk) *pk_ordered = 0;
+        last_pk = sec_pk(rec);
+        n++;
+    }
+    btree_cursor_close(&c);
+    return n;
+}
+
+/* Non-unique secondary index: equal keys sit next to each other, in PK
+ * order, and the search must land on the FIRST of them. */
 static void test_binary_search_first_of_duplicates(void)
 {
     printf("\n[test_binary_search_first_of_duplicates]\n");
     setup();
-    btree_init(&bt, &bp, &dm, TABLE_ID, INVALID_PAGE, TYPE_INT, 2);
+    btree_init(&bt, &bp, &dm, TABLE_ID, INVALID_PAGE, TYPE_INT, TYPE_INT, 2);
 
-    /* 1..300 once each, and key 150 thirty more times */
+    /* 1..300 once each (PK = key), and key 150 thirty more times with
+     * PKs 1030, 1029, ..., 1001: inserted in falling PK order */
     int insert_failures = 0;
-    for (int i = 1; i <= 300; i++) {
-        uint8_t rec[64]; uint16_t rlen = make_record(i, "a", rec);
-        Value kv; kv.type = TYPE_INT; kv.is_null = 0; kv.v.int_val = i;
-        if (btree_insert(&bt, &kv, rec, rlen, NULL) != MYDB_OK) insert_failures++;
-    }
-    for (int d = 0; d < 30; d++) {
-        uint8_t rec[64]; uint16_t rlen = make_record(150, "dup", rec);
-        Value kv; kv.type = TYPE_INT; kv.is_null = 0; kv.v.int_val = 150;
-        if (btree_insert(&bt, &kv, rec, rlen, NULL) != MYDB_OK) insert_failures++;
-    }
+    for (int i = 1; i <= 300; i++)
+        if (sec_insert(i, i) != MYDB_OK) insert_failures++;
+    for (int d = 30; d >= 1; d--)
+        if (sec_insert(150, 1000 + d) != MYDB_OK) insert_failures++;
     CHECK(insert_failures == 0, "duplicate inserts into a non-unique index succeed");
+    CHECK(sec_insert(150, 1005) == MYDB_ERR_DUPLICATE,
+          "the same (key, PK) entry twice is rejected");
 
     Value kv; kv.type = TYPE_INT; kv.is_null = 0; kv.v.int_val = 150;
     BTreeSearchResult r;
     CHECK(btree_search(&bt, &kv, &r) == MYDB_OK && r.found, "key 150 found");
+    int k = 0, pk = 0;
+    CHECK(entry_at(r, &k, &pk) && k == 150 && pk == 150,
+          "search lands on the first of the equal keys (smallest PK)");
 
-    uint8_t *page = bp_fetch_page(&bp, &dm, TABLE_ID, r.page_no);
-    int first = page && slot_cmp_int(page, r.slot_no, 150) == 0 &&
-                (r.slot_no == 0 || slot_cmp_int(page, (uint16_t)(r.slot_no - 1), 150) < 0);
-    if (page) bp_unpin_page(&bp, TABLE_ID, r.page_no, 0);
-    CHECK(first, "search lands on the first of the equal keys");
+    int ordered;
+    CHECK(count_from(150, &ordered) == 31 && ordered,
+          "cursor from 150 returns all 31 entries, in PK order");
+
+    /* delete removes this row's entry, not the first one with key 150 */
+    Value pv; pv.type = TYPE_INT; pv.is_null = 0; pv.v.int_val = 1017;
+    CHECK(btree_delete(&bt, &kv, &pv) == MYDB_OK, "delete (150, 1017)");
+    CHECK(btree_delete(&bt, &kv, &pv) == MYDB_ERR_NOT_FOUND, "(150, 1017) is gone");
+    CHECK(btree_search(&bt, &kv, &r) == MYDB_OK && entry_at(r, &k, &pk) && pk == 150,
+          "(150, 150) is still the first entry");
+    CHECK(count_from(150, &ordered) == 30, "30 entries with key 150 left");
+
+    teardown();
+}
+
+/*
+ * Many rows with one value fill several leaves, so a separator in an
+ * internal page equals the value while the leaf to its left still holds
+ * entries with it. The search for the value must start in that left leaf
+ * (T-036): before, it started in the last leaf and missed the others.
+ */
+static void test_duplicates_span_leaves(void)
+{
+    printf("\n[test_duplicates_span_leaves]\n");
+    setup();
+    btree_init(&bt, &bp, &dm, TABLE_ID, INVALID_PAGE, TYPE_INT, TYPE_INT, 2);
+
+    /* 6000 entries: every third has key 7, the rest keys 10000 + i */
+    const int N = 6000;
+    int insert_failures = 0;
+    for (int i = 1; i <= N; i++)
+        if (sec_insert((i % 3 == 0) ? 7 : 10000 + i, i) != MYDB_OK) insert_failures++;
+    CHECK(insert_failures == 0, "insert 6000 entries, 2000 of them with key 7");
+    CHECK(btree_compute_height(&bt) >= 2, "the tree has more than one leaf");
+
+    int ordered;
+    CHECK(count_from(7, &ordered) == N / 3 && ordered,
+          "cursor from 7 returns all 2000 entries, in PK order");
+
+    /* delete the key-7 entries of every other row; each delete must hit
+     * its own entry */
+    Value kv; kv.type = TYPE_INT; kv.is_null = 0; kv.v.int_val = 7;
+    int del_failures = 0;
+    for (int i = 3; i <= N; i += 6) {
+        Value pv; pv.type = TYPE_INT; pv.is_null = 0; pv.v.int_val = i;
+        if (btree_delete(&bt, &kv, &pv) != MYDB_OK) del_failures++;
+    }
+    CHECK(del_failures == 0, "delete 1000 of the key-7 entries by (7, PK)");
+
+    Value kv2 = kv;
+    Cursor c; uint8_t rec[PAGE_SIZE]; uint16_t rlen;
+    int n = 0, wrong = 0;
+    if (btree_cursor_open_at(&bt, &kv2, &c) == MYDB_OK) {
+        while (btree_cursor_next(&c, rec, &rlen) == MYDB_OK && sec_key(rec) == 7) {
+            if (sec_pk(rec) % 6 != 0) wrong++;   /* only PKs 6, 12, 18, ... remain */
+            n++;
+        }
+        btree_cursor_close(&c);
+    }
+    CHECK(n == N / 6 && wrong == 0, "exactly the other 1000 key-7 entries remain");
 
     teardown();
 }
@@ -500,7 +620,7 @@ static void test_ascending_fills_pages(void)
     unlink(TEST_FILE);
     disk_create(&dm, TEST_FILE);
     bp_init(&bp);
-    btree_init(&bt, &bp, &dm, TABLE_ID, INVALID_PAGE, TYPE_VARCHAR, 0);
+    btree_init(&bt, &bp, &dm, TABLE_ID, INVALID_PAGE, TYPE_VARCHAR, TYPE_VARCHAR, 0);
 
     const int N = 60000;
     int failures = 0;
@@ -586,6 +706,7 @@ int main(void)
     test_random_insert_with_internal_splits();
     test_binary_search_matches_linear();
     test_binary_search_first_of_duplicates();
+    test_duplicates_span_leaves();
     test_ascending_fills_pages();
 
     printf("\nResults: %d/%d passed\n", tests_passed, tests_run);

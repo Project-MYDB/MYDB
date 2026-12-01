@@ -19,12 +19,13 @@
  * struct Cursor MUST be the first member so the cast is valid.
  */
 typedef struct {
-    Cursor       btree_cur;     /* must be first */
-    OpenTable   *ot;
-    RelationDef *rel;
-    Row          current_row;
-    uint8_t      rec_buf[PAGE_SIZE];
-    int          sec_idx;       /* -1 = clustered scan; >=0 = secondary index scan */
+    Cursor         btree_cur;     /* must be first */
+    StorageEngine *se;            /* index scan: cursor_next calls storage_get_by_pk(se, ...) */
+    OpenTable     *ot;
+    RelationDef   *rel;
+    Row            current_row;
+    uint8_t        rec_buf[PAGE_SIZE];
+    int            sec_idx;       /* -1 = clustered scan; >=0 = secondary index scan */
 } StorageScan;
 
 /*
@@ -119,9 +120,9 @@ static OpenTable *open_table(StorageEngine *se, const RelationDef *rel)
     ot->id = rel->table_id;
 
     /* clustered B+ tree */
+    DataType pk_type = rel->columns[rel->pk_col_idx].type;
     btree_init(&ot->clustered, &se->bp, &ot->dm, ot->id,
-               rel->root_page_no,
-               rel->columns[rel->pk_col_idx].type, 0);
+               rel->root_page_no, pk_type, pk_type, 0);
 
     /* secondary B+ trees — unique cols use is_secondary=1 (rejects duplicates),
      * non-unique (INDEXED) cols use is_secondary=2 (allows duplicates). */
@@ -130,7 +131,7 @@ static OpenTable *open_table(StorageEngine *se, const RelationDef *rel)
         uint8_t is_sec = rel->columns[ci].is_unique ? 1 : 2;
         btree_init(&ot->secondary[i], &se->bp, &ot->dm, ot->id,
                    rel->secondary_root_page_no[i],
-                   rel->columns[ci].type, is_sec);
+                   rel->columns[ci].type, pk_type, is_sec);
     }
 
     ot->is_open = 1;
@@ -292,21 +293,37 @@ static uint16_t build_clustered_record(const RelationDef *r, const Row *row,
 
 /* ------------------------------------------------------------------ */
 /*  Secondary index record                                              */
-/*  Format: [klen:2BE][key_bytes][page_no:4LE][slot_no:2LE]            */
+/*  Format: [klen:2BE][key_bytes][pk_bytes]   klen covers both          */
+/*                                                                      */
+/*  The entry holds the row's primary key, not its RID (T-033). A RID  */
+/*  (page, slot) goes stale when slots shift on insert/delete, on a    */
+/*  leaf split and on update; the PK does not. A lookup reads the PK   */
+/*  and searches the clustered tree for it (as InnoDB does).           */
+/*  The tree orders entries by (key, PK), so rows sharing a value in a */
+/*  non-unique index have different entries (T-036, see btree.h).     */
 /* ------------------------------------------------------------------ */
 
-static uint16_t build_secondary_record(const Value *key, RID rid, uint8_t *out)
-{
-    uint8_t  key_buf[MAX_VARCHAR_LEN + 2];
-    uint16_t klen = btree_key_encode(key, key_buf);
+/* largest entry: VARCHAR key + VARCHAR PK, each encoded as 2 + 150 B */
+#define SEC_REC_MAX  (2 + BTREE_MAX_KEY)
 
-    uint16_t off = 0;
-    out[off++] = (uint8_t)(klen >> 8);
-    out[off++] = (uint8_t)(klen & 0xFF);
-    memcpy(out + off, key_buf, klen);  off += klen;
-    memcpy(out + off, &rid.page_no, 4);  off += 4;
-    memcpy(out + off, &rid.slot_no, 2);  off += 2;
-    return off;
+static uint16_t build_secondary_record(const Value *key, const Value *pk,
+                                       uint8_t *out)
+{
+    uint16_t klen = btree_key_encode(key, out + 2);
+    klen = (uint16_t)(klen + btree_key_encode(pk, out + 2 + klen));
+    out[0] = (uint8_t)(klen >> 8);
+    out[1] = (uint8_t)(klen & 0xFF);
+    return (uint16_t)(2 + klen);
+}
+
+/* Read the PK out of a secondary entry built above: it follows the
+ * column key, whose length comes from the column type. */
+static void secondary_record_get_pk(const uint8_t *srec, DataType key_type,
+                                    DataType pk_type, Value *out_pk)
+{
+    uint16_t klen = ((uint16_t)srec[0] << 8) | srec[1];
+    uint16_t col  = btree_key_field_len(srec + 2, key_type);
+    btree_key_decode(srec + 2 + col, (uint16_t)(klen - col), pk_type, out_pk);
 }
 
 /* Compare two Values of the same type via their encoded key form. */
@@ -551,7 +568,8 @@ int storage_add_index(StorageEngine *se, RelationDef *rel, int col_idx)
     /* Wire up the BTree handle in the open-table slot */
     uint8_t is_sec = rel->columns[col_idx].is_unique ? 1 : 2;
     btree_init(&ot->secondary[idx_slot], &se->bp, &ot->dm, ot->id,
-               sec_pno, rel->columns[col_idx].type, is_sec);
+               sec_pno, rel->columns[col_idx].type,
+               rel->columns[rel->pk_col_idx].type, is_sec);
 
     /* Backfill: scan every existing row and insert into the new secondary
      * B-tree.  We collect the full row from the clustered leaf and use the
@@ -573,13 +591,15 @@ int storage_add_index(StorageEngine *se, RelationDef *rel, int col_idx)
         /* Skip NULL values — nulls are not indexed */
         if (row.cols[col_idx].is_null) continue;
 
-        RID rid = { btree_cur.last_page_no, btree_cur.last_slot };
+        /* The row's PK, from the clustered record's key */
+        Value pk_val;
+        record_get_pk(rec_buf, rel->columns[rel->pk_col_idx].type, &pk_val);
 
-        /* Secondary record: 2B klen + key bytes + 4B page_no + 2B slot_no.
-         * Maximum key size is MAX_VARCHAR_LEN, so the tight bound is
-         * MAX_VARCHAR_LEN+2+4+2 = 158 B — no need for a full PAGE_SIZE buffer. */
-        uint8_t  srec[MAX_VARCHAR_LEN + 2 + 4 + 2];
-        uint16_t slen = build_secondary_record(&row.cols[col_idx], rid, srec);
+        /* Secondary record: 2B klen + key bytes + PK bytes.
+         * Both are at most 2 + MAX_VARCHAR_LEN bytes encoded, so the tight
+         * bound is SEC_REC_MAX = 306 B — no need for a full PAGE_SIZE buffer. */
+        uint8_t  srec[SEC_REC_MAX];
+        uint16_t slen = build_secondary_record(&row.cols[col_idx], &pk_val, srec);
 
         rc = btree_insert(&ot->secondary[idx_slot],
                           &row.cols[col_idx], srec, slen, NULL);
@@ -652,8 +672,8 @@ int storage_insert(StorageEngine *se, RelationDef *rel,
          * would encode as 0, take key 0 and clash with a real 0 or a
          * second NULL (T-035). */
         if (row->cols[ci].is_null) continue;
-        uint8_t  srec[MAX_VARCHAR_LEN + 2 + 4 + 2];
-        uint16_t slen = build_secondary_record(&row->cols[ci], rid, srec);
+        uint8_t  srec[SEC_REC_MAX];
+        uint16_t slen = build_secondary_record(&row->cols[ci], &row->cols[pk], srec);
 
         rc = btree_insert(&ot->secondary[i], &row->cols[ci], srec, slen, NULL);
         if (rc != MYDB_OK) return rc;
@@ -699,10 +719,11 @@ int storage_delete(StorageEngine *se, RelationDef *rel, RID rid)
         /* a NULL has no index entry; deleting "its" key would remove
          * another row's entry for 0 (T-035) */
         if (row.cols[ci].is_null) continue;
-        btree_delete(&ot->secondary[i], &row.cols[ci]);
+        /* this row's entry only: (value, PK) (T-036) */
+        btree_delete(&ot->secondary[i], &row.cols[ci], &pk_val);
     }
 
-    return btree_delete(&ot->clustered, &pk_val);
+    return btree_delete(&ot->clustered, &pk_val, NULL);
 }
 
 /* ------------------------------------------------------------------ */
@@ -767,8 +788,11 @@ int storage_update(StorageEngine *se, RelationDef *rel,
             sec_changed[i] = (old_v->is_null != new_v->is_null);
         else
             sec_changed[i] = (value_compare(old_v, new_v) != 0);
-        /* a NULL is never a duplicate: it gets no index entry (T-035) */
-        if (sec_changed[i] && !new_row->cols[ci].is_null) {
+        /* a NULL is never a duplicate: it gets no index entry (T-035).
+         * Only a UNIQUE index rejects a value another row has; in a
+         * non-unique index rows may share it (T-036). */
+        if (sec_changed[i] && !new_row->cols[ci].is_null &&
+            rel->columns[ci].is_unique) {
             BTreeSearchResult res;
             if (btree_search(&ot->secondary[i], &new_row->cols[ci], &res) == MYDB_OK
                 && res.found)
@@ -776,13 +800,20 @@ int storage_update(StorageEngine *se, RelationDef *rel,
         }
     }
 
+    /*
+     * An entry is rewritten when its column changed, or when the PK
+     * changed: the entry holds the PK (T-033), so after a PK change even
+     * an unchanged column's entry points to the old PK. The duplicate
+     * check above stays on sec_changed only: with an unchanged value the
+     * search would find this row's own entry.
+     */
     for (int i = 0; i < rel->num_secondary_indexes; i++) {
-        if (!sec_changed[i]) continue;
+        if (!sec_changed[i] && !pk_changed) continue;
         int ci = rel->secondary_col_idx[i];
         if (old_row.cols[ci].is_null) continue;   /* NULL had no entry (T-035) */
-        btree_delete(&ot->secondary[i], &old_row.cols[ci]);
+        btree_delete(&ot->secondary[i], &old_row.cols[ci], &old_pk);   /* (value, old PK) */
     }
-    btree_delete(&ot->clustered, &old_pk);
+    btree_delete(&ot->clustered, &old_pk, NULL);
 
     uint8_t  new_rec[PAGE_SIZE];
     uint16_t new_rec_len = build_clustered_record(rel, new_row, trx_id, new_rec);
@@ -792,11 +823,11 @@ int storage_update(StorageEngine *se, RelationDef *rel,
     rel->root_page_no = ot->clustered.root_page_no;
 
     for (int i = 0; i < rel->num_secondary_indexes; i++) {
-        if (!sec_changed[i]) continue;
+        if (!sec_changed[i] && !pk_changed) continue;
         int ci = rel->secondary_col_idx[i];
         if (new_row->cols[ci].is_null) continue;  /* NULLs are not indexed (T-035) */
-        uint8_t  srec[MAX_VARCHAR_LEN + 2 + 4 + 2];
-        uint16_t slen = build_secondary_record(&new_row->cols[ci], new_rid, srec);
+        uint8_t  srec[SEC_REC_MAX];
+        uint16_t slen = build_secondary_record(&new_row->cols[ci], new_pk, srec);
         rc = btree_insert(&ot->secondary[i], &new_row->cols[ci], srec, slen, NULL);
         if (rc != MYDB_OK) return rc;
         rel->secondary_root_page_no[i] = ot->secondary[i].root_page_no;
@@ -828,7 +859,7 @@ Row *storage_get_by_index(StorageEngine *se, RelationDef *rel,
     OpenTable *ot = open_table(se, rel);
     if (!ot) return NULL;
 
-    /* Step 1: descend secondary tree → secondary record {klen, key, page_no, slot_no} */
+    /* Step 1: descend secondary tree → secondary record {klen, key, pklen, pk} */
     BTreeSearchResult sec_res;
     if (btree_search(&ot->secondary[sec_idx], key, &sec_res) != MYDB_OK) return NULL;
     if (!sec_res.found) return NULL;
@@ -842,36 +873,16 @@ Row *storage_get_by_index(StorageEngine *se, RelationDef *rel,
         return NULL;
     }
 
-    /* Parse the RID out of the secondary record: [klen:2][key:klen][page_no:4][slot_no:2] */
-    const uint8_t *srec = sec_page + doff;
-    uint16_t klen = ((uint16_t)srec[0] << 8) | srec[1];
-    RID rid;
-    memcpy(&rid.page_no, srec + 2 + klen,     4);
-    memcpy(&rid.slot_no, srec + 2 + klen + 4, 2);
+    /* Parse the PK out of the secondary record: [klen:2][key][pk] */
+    Value pk;
+    secondary_record_get_pk(sec_page + doff, rel->columns[col_idx].type,
+                            rel->columns[rel->pk_col_idx].type, &pk);
     bp_unpin_page(&se->bp, ot->id, sec_res.page_no, 0);
 
-    /* Step 2: fetch full row from clustered tree using the RID */
-    uint8_t *clust_page = bp_fetch_page(&se->bp, &ot->dm, ot->id, rid.page_no);
-    if (!clust_page) return NULL;
-
-    uint16_t cdoff, cdsz;
-    if (page_get_record(clust_page, rid.slot_no, &cdoff, &cdsz) != MYDB_OK) {
-        bp_unpin_page(&se->bp, ot->id, rid.page_no, 0);
-        return NULL;
-    }
-
-    uint8_t rec[PAGE_SIZE];
-    memcpy(rec, clust_page + cdoff, cdsz);
-    bp_unpin_page(&se->bp, ot->id, rid.page_no, 0);
-
-    uint16_t cklen = ((uint16_t)rec[0] << 8) | rec[1];
-    uint16_t voff  = 2 + cklen + 2;
-
-    static Row result;
-    memset(&result, 0, sizeof(result));
-    deserialize_row_value(rec + voff, cdsz - voff, rel, &result);
-    result.rid = rid;
-    return &result;
+    /* Step 2: fetch the full row from the clustered tree by its PK. The
+     * returned row's rid is where the row is now, so a following
+     * pm_update / pm_delete by that rid acts on the right row. */
+    return storage_get_by_pk(se, rel, &pk);
 }
 
 /* ------------------------------------------------------------------ */
@@ -900,6 +911,7 @@ Cursor *storage_scan_by_index(StorageEngine *se, RelationDef *rel,
     if (!sc) return NULL;
 
     memset(sc, 0, sizeof(StorageScan));
+    sc->se      = se;
     sc->ot      = ot;
     sc->rel     = rel;
     sc->sec_idx = sec_idx;
@@ -1026,44 +1038,24 @@ Row *cursor_next(Cursor *cur)
     /* ---- Secondary index scan ----
      *
      * Step 1: advance the secondary index cursor to get the next
-     *         secondary record: [klen:2BE][key:klen][page_no:4LE][slot_no:2LE]
-     * Step 2: parse the RID out of the secondary record.
-     * Step 3: fetch the full row from the clustered index using that RID.
+     *         secondary record: [klen:2BE][key][pk]
+     * Step 2: parse the PK out of the secondary record.
+     * Step 3: fetch the full row from the clustered index by that PK.
      */
     uint16_t sec_len;
     if (btree_cursor_next(&sc->btree_cur, sc->rec_buf, &sec_len) != MYDB_OK)
         return NULL;
 
-    uint16_t klen = ((uint16_t)sc->rec_buf[0] << 8) | sc->rec_buf[1];
-    RID rid;
-    memcpy(&rid.page_no, sc->rec_buf + 2 + klen,     4);
-    memcpy(&rid.slot_no, sc->rec_buf + 2 + klen + 4, 2);
+    Value pk;
+    int ci = sc->rel->secondary_col_idx[sc->sec_idx];
+    secondary_record_get_pk(sc->rec_buf, sc->rel->columns[ci].type,
+                            sc->rel->columns[sc->rel->pk_col_idx].type, &pk);
 
-    /* Fetch the full row from the clustered index using the RID.
-     * The BufferPool pointer is accessible via the clustered BTree handle
-     * stored in the OpenTable (sc->ot->clustered.bp). */
-    BufferPool *bp = sc->ot->clustered.bp;
-    uint8_t *clust_page = bp_fetch_page(bp, &sc->ot->dm,
-                                         sc->ot->id, rid.page_no);
-    if (!clust_page) return NULL;
-
-    uint16_t doff, dsz;
-    if (page_get_record(clust_page, rid.slot_no, &doff, &dsz) != MYDB_OK) {
-        bp_unpin_page(bp, sc->ot->id, rid.page_no, 0);
-        return NULL;
-    }
-
-    uint8_t clust_rec[PAGE_SIZE];
-    memcpy(clust_rec, clust_page + doff, dsz);
-    bp_unpin_page(bp, sc->ot->id, rid.page_no, 0);
-
-    uint16_t cklen = ((uint16_t)clust_rec[0] << 8) | clust_rec[1];
-    uint16_t voff  = 2 + cklen + 2;
-
-    memset(&sc->current_row, 0, sizeof(Row));
-    deserialize_row_value(clust_rec + voff, dsz - voff,
-                          sc->rel, &sc->current_row);
-    sc->current_row.rid = rid;
+    /* storage_get_by_pk returns its own static Row; copy it into the
+     * cursor so the row stays valid until the next cursor_next. */
+    Row *r = storage_get_by_pk(sc->se, sc->rel, &pk);
+    if (!r) return NULL;
+    sc->current_row = *r;
     return &sc->current_row;
 }
 

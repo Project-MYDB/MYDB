@@ -6,10 +6,11 @@
  * index as the key 0, so a second NULL, or a real 0 after a NULL, failed
  * with MYDB_ERR_DUPLICATE, and deleting a NULL row deleted the key 0.
  *
- * Table t (id INT PRIMARY KEY, code INT UNIQUE). The rows are arranged
- * so no delete or update shifts another row's slot: secondary entries
- * hold physical RIDs that go stale when slots shift (T-033), and this
- * test is not about that.
+ * Table t (id INT PRIMARY KEY, code INT UNIQUE). The rows were arranged
+ * so no delete or update shifts another row's slot, because secondary
+ * entries used to hold physical RIDs that went stale when slots shifted.
+ * Entries hold the PK now (T-033, see test_storage_secondary_pk); the
+ * order is kept, it does no harm.
  */
 #include <stdio.h>
 #include <string.h>
