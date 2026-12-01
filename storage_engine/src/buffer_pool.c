@@ -33,11 +33,12 @@ static int find_frame(BufferPool *bp, int table_id, uint32_t page_no)
 }
 
 /*
- * Make frame fi empty: drop its hash entry and clear its key. The page
- * bytes stay until a later load overwrites them. The frame keeps its
- * place in the LRU list; lru_find_victim() takes empty frames first.
+ * Clear frame fi: clear its key (is_valid = 0) and remove its entry from
+ * the hash table, so no lookup finds the old page in it. The page bytes
+ * are not touched; a later load overwrites them. The frame keeps its
+ * place in the LRU list; lru_find_victim() takes such frames first.
  */
-static void forget_frame(BufferPool *bp, int fi)
+static void bp_clear_frame(BufferPool *bp, int fi)
 {
     BPFrameKey *k = &bp->keys[fi];
     if (!k->is_valid) return;
@@ -110,13 +111,13 @@ uint8_t *bp_fetch_page(BufferPool *bp, DiskManager *dm,
     }
 
     /*
-     * Empty the frame before the read overwrites its bytes (T-037). If
-     * the read or the checksum fails below, the frame is left empty, not
+     * Clear the frame before the read overwrites its bytes (T-037). If
+     * the read or the checksum fails below, the frame is left cleared, not
      * still keyed as the victim page with other bytes in it (a later hit
      * would return wrong bytes, a later flush would write them over the
      * victim on disk). The new key is set only after the load succeeds.
      */
-    forget_frame(bp, victim);
+    bp_clear_frame(bp, victim);
 
     /* Load the requested page into this frame */
     if (disk_read_page(dm, page_no, bp->pages[victim]) != MYDB_OK)
@@ -241,7 +242,7 @@ int bp_evict_table(BufferPool *bp, int table_id)
         /* Evict: just invalidate — caller must flush first.
          * Only the key, DM pointer and hash entry are cleared; the page
          * bytes stay until a later load overwrites them. */
-        forget_frame(bp, i);
+        bp_clear_frame(bp, i);
     }
     return MYDB_OK;
 }

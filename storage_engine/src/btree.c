@@ -188,12 +188,51 @@ void btree_init(BTree *bt, BufferPool *bp, DiskManager *dm,
 /*  Tree traversal helpers                                            */
 /* ================================================================== */
 
+/* Compare the key of the record in directory slot i with `key`.
+ * The key is compared where it sits in the page ([key_len:2][key]),
+ * not copied out first with record_get_key. */
+static int slot_key_compare(const uint8_t *page, uint16_t i,
+                            const uint8_t *key, uint16_t klen, DataType type)
+{
+    const uint8_t *rec   = page + page_dir_get(page, i);
+    uint16_t       rklen = ((uint16_t)rec[0] << 8) | rec[1];
+
+    return btree_key_compare(rec + 2, rklen, key, klen, type);
+}
+
+/*
+ * Binary search of the page directory. The directory is in key order
+ * and holds only live records (page_delete_record removes the slot), so
+ * halving the range each step is safe.
+ *
+ *   include_equal = 1: first slot whose key >= key
+ *   include_equal = 0: first slot whose key >  key
+ *
+ * Returns num_dir_slots if no slot qualifies. With duplicate keys
+ * (non-unique secondary index), include_equal = 1 gives the FIRST of the
+ * equal keys, the same slot the old front-to-back scan stopped at.
+ */
+static uint16_t directory_search(const uint8_t *page,
+                                    const uint8_t *key, uint16_t klen,
+                                    DataType type, int include_equal)
+{
+    uint16_t lo = 0, hi = page_dir_count(page);   /* answer is in [lo, hi] */
+    while (lo < hi) {
+        uint16_t mid = (uint16_t)(lo + (hi - lo) / 2);
+        int cmp = slot_key_compare(page, mid, key, klen, type);
+        if (cmp < 0 || (cmp == 0 && !include_equal))
+            lo = (uint16_t)(mid + 1);   /* slot mid is too small: answer is right of it */
+        else
+            hi = mid;                   /* slot mid qualifies: answer is mid or left of it */
+    }
+    return lo;
+}
+
 /*
  * Search a leaf page for an encoded key.
  *
- * Iterates the directory in key order. With the directory maintained
- * in key order, this is a straight scan (could be binary-searched as
- * a future perf optimization).
+ * The directory is maintained in key order, so this is a binary search
+ * (directory_search) instead of the old straight scan.
  *
  *   found_out = 1, slot_out = matching slot           — exact match
  *   found_out = 0, slot_out = first slot whose key > key (insertion point);
@@ -202,44 +241,24 @@ void btree_init(BTree *bt, BufferPool *bp, DiskManager *dm,
 static void leaf_search(const uint8_t *page, const uint8_t *key, uint16_t klen,
                         DataType type, uint16_t *slot_out, uint8_t *found_out)
 {
-    uint16_t n = page_dir_count(page);
-    *found_out = 0;
-    *slot_out  = n;
+    uint16_t n    = page_dir_count(page);
+    uint16_t slot = directory_search(page, key, klen, type, 1);
 
-    for (uint16_t i = 0; i < n; i++) {
-        uint16_t doff = page_dir_get(page, i);
-
-        uint8_t  rk[MAX_VARCHAR_LEN + 2];
-        uint16_t rklen;
-        record_get_key(page + doff, rk, &rklen);
-
-        int cmp = btree_key_compare(rk, rklen, key, klen, type);
-        if (cmp == 0) { *slot_out = i; *found_out = 1; return; }
-        if (cmp >  0) { *slot_out = i; return; }
-    }
+    *slot_out  = slot;
+    *found_out = (slot < n &&
+                  slot_key_compare(page, slot, key, klen, type) == 0);
 }
 
 /*
  * Find the slot index in a leaf or internal page where a record with
  * the given key should be inserted (first slot whose key >= search key,
- * or num_dir_slots if all are <).
+ * or num_dir_slots if all are <). Binary search, see directory_search.
  */
 static uint16_t find_insertion_slot(const uint8_t *page,
                                     const uint8_t *key, uint16_t klen,
                                     DataType type)
 {
-    uint16_t n = page_dir_count(page);
-    for (uint16_t i = 0; i < n; i++) {
-        uint16_t doff = page_dir_get(page, i);
-
-        uint8_t  rk[MAX_VARCHAR_LEN + 2];
-        uint16_t rklen;
-        record_get_key(page + doff, rk, &rklen);
-
-        if (btree_key_compare(rk, rklen, key, klen, type) >= 0)
-            return i;
-    }
-    return n;
+    return directory_search(page, key, klen, type, 1);
 }
 
 /*
@@ -247,28 +266,22 @@ static uint16_t find_insertion_slot(const uint8_t *page,
  * Internal records are ordered by separator key in the directory; we
  * follow the rightmost separator <= search key, or the leftmost child
  * (stored in prev_page) if all separators are > key.
+ *
+ * Binary search: find the first separator > key; the one before it is
+ * the rightmost separator <= key.
  */
 static uint32_t internal_search(const uint8_t *page, const uint8_t *key,
                                   uint16_t klen, DataType type)
 {
-    uint16_t n = page_dir_count(page);
+    uint16_t first_above = directory_search(page, key, klen, type, 0);
 
-    PageHeader hdr;
-    page_read_header(page, &hdr);
-    uint32_t child = hdr.prev_page; /* leftmost child page */
-
-    for (uint16_t i = 0; i < n; i++) {
-        uint16_t doff = page_dir_get(page, i);
-
-        uint8_t  rk[MAX_VARCHAR_LEN + 2];
-        uint16_t rklen;
-        record_get_key(page + doff, rk, &rklen);
-
-        int cmp = btree_key_compare(rk, rklen, key, klen, type);
-        if (cmp > 0) break;
-        child = record_get_child(page + doff);
+    if (first_above == 0) {
+        PageHeader hdr;
+        page_read_header(page, &hdr);
+        return hdr.prev_page; /* leftmost child page */
     }
-    return child;
+    uint16_t doff = page_dir_get(page, (uint16_t)(first_above - 1));
+    return record_get_child(page + doff);
 }
 
 /* ================================================================== */

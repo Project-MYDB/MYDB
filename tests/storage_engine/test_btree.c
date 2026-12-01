@@ -4,6 +4,7 @@
 #include <stdlib.h>
 
 #include "btree.h"
+#include "page.h"
 
 #define TEST_FILE "/tmp/mydb_test_btree.mydb"
 #define TABLE_ID  0
@@ -318,6 +319,136 @@ static void test_random_insert_with_internal_splits(void)
 }
 
 /* ------------------------------------------------------------------ */
+/*  In-page binary search                                              */
+/* ------------------------------------------------------------------ */
+
+/* Key of the record in directory slot i, compared with an INT key. */
+static int slot_cmp_int(const uint8_t *page, uint16_t i, int key)
+{
+    const uint8_t *rec = page + page_dir_get(page, i);
+    uint16_t rklen = (uint16_t)((rec[0] << 8) | rec[1]);
+    Value kv; kv.type = TYPE_INT; kv.is_null = 0; kv.v.int_val = key;
+    uint8_t enc[8]; uint16_t klen = btree_key_encode(&kv, enc);
+    return btree_key_compare(rec + 2, rklen, enc, klen, TYPE_INT);
+}
+
+/* The old front-to-back answer: first slot whose key >= key. */
+static uint16_t linear_first_slot(const uint8_t *page, int key)
+{
+    uint16_t n = page_dir_count(page);
+    for (uint16_t i = 0; i < n; i++)
+        if (slot_cmp_int(page, i, key) >= 0) return i;
+    return n;
+}
+
+/* Search `key` and check the result against a linear scan of the same
+ * leaf. Returns 1 if slot and found flag agree. */
+static int search_matches_linear(int key, int want_found)
+{
+    Value kv; kv.type = TYPE_INT; kv.is_null = 0; kv.v.int_val = key;
+    BTreeSearchResult r;
+    if (btree_search(&bt, &kv, &r) != MYDB_OK) return 0;
+    if (r.found != want_found) return 0;
+
+    uint8_t *page = bp_fetch_page(&bp, &dm, TABLE_ID, r.page_no);
+    if (!page) return 0;
+    int ok = (r.slot_no == linear_first_slot(page, key));
+    bp_unpin_page(&bp, TABLE_ID, r.page_no, 0);
+    return ok;
+}
+
+/* Even keys in random order, enough for several levels. Every even key
+ * is found, every odd key is not, and the slot returned is the same one
+ * the old linear scan gave, both for hits and for insertion points. */
+static void test_binary_search_matches_linear(void)
+{
+    printf("\n[test_binary_search_matches_linear]\n");
+    setup();
+
+    const int N = 20000;
+    int *keys = malloc(sizeof(int) * N);
+    for (int i = 0; i < N; i++) keys[i] = 2 * (i + 1);   /* 2, 4, ..., 2N */
+    srand(777);
+    for (int i = N - 1; i > 0; i--) {
+        int j = rand() % (i + 1);
+        int t = keys[i]; keys[i] = keys[j]; keys[j] = t;
+    }
+
+    int insert_failures = 0;
+    for (int i = 0; i < N; i++) {
+        uint8_t rec[64];
+        uint16_t rlen = make_record(keys[i], "v", rec);
+        Value kv; kv.type = TYPE_INT; kv.is_null = 0; kv.v.int_val = keys[i];
+        if (btree_insert(&bt, &kv, rec, rlen, NULL) != MYDB_OK) insert_failures++;
+    }
+    CHECK(insert_failures == 0, "20000 random-order inserts succeed");
+
+    int hit_bad = 0, miss_bad = 0;
+    for (int k = 2; k <= 2 * N; k += 2)
+        if (!search_matches_linear(k, 1)) hit_bad++;
+    for (int k = 1; k <= 2 * N + 1; k += 2)
+        if (!search_matches_linear(k, 0)) miss_bad++;
+    CHECK(hit_bad == 0,  "every present key found, at the linear-scan slot");
+    CHECK(miss_bad == 0, "every absent key missed, slot = linear-scan insertion point");
+
+    CHECK(search_matches_linear(-1000, 0), "key below the smallest: miss, slot 0 of first leaf");
+    CHECK(search_matches_linear(2 * N + 1000, 0), "key above the largest: miss, past the last slot");
+
+    /* scan order still ascending (insertion slots were right) */
+    Cursor c;
+    int prev = -1, ordered = 1, count = 0;
+    uint8_t rec[PAGE_SIZE]; uint16_t rlen;
+    int opened = (btree_cursor_open(&bt, &c) == MYDB_OK);
+    while (opened && btree_cursor_next(&c, rec, &rlen) == MYDB_OK) {
+        uint16_t klen = (uint16_t)((rec[0] << 8) | rec[1]);
+        Value v; btree_key_decode(rec + 2, klen, TYPE_INT, &v);
+        if (v.v.int_val <= prev) ordered = 0;
+        prev = v.v.int_val;
+        count++;
+    }
+    if (opened) btree_cursor_close(&c);
+    CHECK(ordered && count == N, "cursor returns all keys in ascending order");
+
+    free(keys);
+    teardown();
+}
+
+/* Non-unique secondary index: equal keys sit next to each other and the
+ * search must land on the FIRST of them, as the linear scan did. */
+static void test_binary_search_first_of_duplicates(void)
+{
+    printf("\n[test_binary_search_first_of_duplicates]\n");
+    setup();
+    btree_init(&bt, &bp, &dm, TABLE_ID, INVALID_PAGE, TYPE_INT, 2);
+
+    /* 1..300 once each, and key 150 thirty more times */
+    int insert_failures = 0;
+    for (int i = 1; i <= 300; i++) {
+        uint8_t rec[64]; uint16_t rlen = make_record(i, "a", rec);
+        Value kv; kv.type = TYPE_INT; kv.is_null = 0; kv.v.int_val = i;
+        if (btree_insert(&bt, &kv, rec, rlen, NULL) != MYDB_OK) insert_failures++;
+    }
+    for (int d = 0; d < 30; d++) {
+        uint8_t rec[64]; uint16_t rlen = make_record(150, "dup", rec);
+        Value kv; kv.type = TYPE_INT; kv.is_null = 0; kv.v.int_val = 150;
+        if (btree_insert(&bt, &kv, rec, rlen, NULL) != MYDB_OK) insert_failures++;
+    }
+    CHECK(insert_failures == 0, "duplicate inserts into a non-unique index succeed");
+
+    Value kv; kv.type = TYPE_INT; kv.is_null = 0; kv.v.int_val = 150;
+    BTreeSearchResult r;
+    CHECK(btree_search(&bt, &kv, &r) == MYDB_OK && r.found, "key 150 found");
+
+    uint8_t *page = bp_fetch_page(&bp, &dm, TABLE_ID, r.page_no);
+    int first = page && slot_cmp_int(page, r.slot_no, 150) == 0 &&
+                (r.slot_no == 0 || slot_cmp_int(page, (uint16_t)(r.slot_no - 1), 150) < 0);
+    if (page) bp_unpin_page(&bp, TABLE_ID, r.page_no, 0);
+    CHECK(first, "search lands on the first of the equal keys");
+
+    teardown();
+}
+
+/* ------------------------------------------------------------------ */
 
 int main(void)
 {
@@ -329,6 +460,8 @@ int main(void)
     test_splits();
     test_varchar_key();
     test_random_insert_with_internal_splits();
+    test_binary_search_matches_linear();
+    test_binary_search_first_of_duplicates();
 
     printf("\nResults: %d/%d passed\n", tests_passed, tests_run);
     return (tests_passed == tests_run) ? 0 : 1;
