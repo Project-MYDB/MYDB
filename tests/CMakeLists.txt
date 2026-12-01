@@ -12,7 +12,7 @@ endforeach()
 # Pure storage_engine modules (stateless I/O layer).
 set(STORAGE_ONLY_TEST_MODULES
     disk_manager page lru_list bp_page_hash buffer_pool btree relation_def storage_null_index storage_secondary_pk
-    storage_delete)
+    storage_delete storage_insert)
 
 foreach(mod ${STORAGE_ONLY_TEST_MODULES})
     add_executable(test_${mod} storage_engine/test_${mod}.c)
@@ -123,3 +123,9 @@ add_test(NAME test_joins COMMAND test_joins)
 add_executable(test_delete execution_engine/test_delete.cpp)
 target_link_libraries(test_delete PRIVATE engine)
 add_test(NAME test_delete COMMAND test_delete)
+
+# INSERT: a UNIQUE or PK duplicate leaves nothing behind, also inside
+# BEGIN ... COMMIT (review finding 2, 2026-12-01).
+add_executable(test_insert execution_engine/test_insert.cpp)
+target_link_libraries(test_insert PRIVATE engine)
+add_test(NAME test_insert COMMAND test_insert)

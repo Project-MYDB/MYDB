@@ -659,6 +659,27 @@ int storage_insert(StorageEngine *se, RelationDef *rel,
 
     int pk = rel->pk_col_idx;
 
+    /*
+     * 1. Check every tree before changing any. Each btree_insert checks
+     * only its own tree, so if a UNIQUE index found the duplicate during
+     * its own insert, the row would already be in the clustered tree (and
+     * in the indexes before it), with nothing to take it out again.
+     * btree_insert keeps its own checks as a safety net.
+     */
+    BTreeSearchResult res;
+    if (btree_search(&ot->clustered, &row->cols[pk], &res) != MYDB_OK) return MYDB_ERR;
+    if (res.found) return MYDB_ERR_DUPLICATE;
+
+    for (int i = 0; i < rel->num_secondary_indexes; i++) {
+        int ci = rel->secondary_col_idx[i];
+        /* a NULL is never a duplicate: it gets no index entry (T-035) */
+        if (!rel->columns[ci].is_unique || row->cols[ci].is_null) continue;
+        if (btree_search(&ot->secondary[i], &row->cols[ci], &res) != MYDB_OK)
+            return MYDB_ERR;
+        if (res.found) return MYDB_ERR_DUPLICATE;
+    }
+
+    /* 2. the row. A failure here (I/O, no free page) changes nothing. */
     uint8_t  rec_buf[PAGE_SIZE];
     uint16_t rec_len = build_clustered_record(rel, row, trx_id, rec_buf);
 
@@ -667,6 +688,10 @@ int storage_insert(StorageEngine *se, RelationDef *rel,
     if (rc != MYDB_OK) return rc;
     rel->root_page_no = ot->clustered.root_page_no;
 
+    /* 3. the index entries. A failure here (I/O, no free page) takes out
+     * what was added: the entries before this index, then the row. There
+     * is no undo log before WAL; if one of these deletes fails too, the
+     * row is left with entries missing. */
     for (int i = 0; i < rel->num_secondary_indexes; i++) {
         int ci = rel->secondary_col_idx[i];
         /* NULLs are not indexed, same as the CREATE INDEX backfill. A NULL
@@ -677,7 +702,15 @@ int storage_insert(StorageEngine *se, RelationDef *rel,
         uint16_t slen = build_secondary_record(&row->cols[ci], &row->cols[pk], srec);
 
         rc = btree_insert(&ot->secondary[i], &row->cols[ci], srec, slen, NULL);
-        if (rc != MYDB_OK) return rc;
+        if (rc != MYDB_OK) {
+            for (int j = 0; j < i; j++) {
+                int cj = rel->secondary_col_idx[j];
+                if (row->cols[cj].is_null) continue;
+                btree_delete(&ot->secondary[j], &row->cols[cj], &row->cols[pk]);
+            }
+            btree_delete(&ot->clustered, &row->cols[pk], NULL);
+            return rc;
+        }
         rel->secondary_root_page_no[i] = ot->secondary[i].root_page_no;
     }
 
