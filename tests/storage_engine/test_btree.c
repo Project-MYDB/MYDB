@@ -449,6 +449,130 @@ static void test_binary_search_first_of_duplicates(void)
 }
 
 /* ------------------------------------------------------------------ */
+/*  Ascending inserts split at the end (T-018)                         */
+/* ------------------------------------------------------------------ */
+
+/* Free bytes on page pno (pinned and unpinned here). */
+static uint16_t free_bytes(uint32_t pno)
+{
+    uint8_t *p = bp_fetch_page(&bp, &dm, TABLE_ID, pno);
+    uint16_t f = p ? page_free_space(p) : PAGE_SIZE;
+    if (p) bp_unpin_page(&bp, TABLE_ID, pno, 0);
+    return f;
+}
+
+static PageHeader header_of(uint32_t pno)
+{
+    PageHeader h; memset(&h, 0, sizeof(h));
+    uint8_t *p = bp_fetch_page(&bp, &dm, TABLE_ID, pno);
+    if (p) { page_read_header(p, &h); bp_unpin_page(&bp, TABLE_ID, pno, 0); }
+    return h;
+}
+
+/* Insert a VARCHAR key "k<8 digits>xxx..." of 100 chars, so pages hold
+ * ~140 records and a few thousand rows give a three-level tree. */
+static int insert_long_key(int i)
+{
+    Value k; memset(&k, 0, sizeof(k)); k.type = TYPE_VARCHAR;
+    char s[101];
+    snprintf(s, sizeof(s), "k%08d", i);
+    memset(s + 9, 'x', 91); s[100] = '\0';
+    k.v.varchar_val.len = 100;
+    memcpy(k.v.varchar_val.data, s, 100);
+
+    uint8_t enc[MAX_VARCHAR_LEN + 2]; uint16_t klen = btree_key_encode(&k, enc);
+    uint8_t rec[MAX_VARCHAR_LEN + 8];
+    rec[0] = (uint8_t)(klen >> 8); rec[1] = (uint8_t)klen;
+    memcpy(rec + 2, enc, klen);
+    rec[2 + klen] = 0; rec[3 + klen] = 0;   /* empty value */
+    return btree_insert(&bt, &k, rec, (uint16_t)(4 + klen), NULL);
+}
+
+/*
+ * Ascending keys: every leaf and every internal page except the last on
+ * its level must be (almost) full. With a middle split they stay about
+ * half full, because no later key ever lands in a left half again.
+ * "Almost full" = less than 10% of the page free.
+ */
+static void test_ascending_fills_pages(void)
+{
+    printf("\n[test_ascending_fills_pages]\n");
+    unlink(TEST_FILE);
+    disk_create(&dm, TEST_FILE);
+    bp_init(&bp);
+    btree_init(&bt, &bp, &dm, TABLE_ID, INVALID_PAGE, TYPE_VARCHAR, 0);
+
+    const int N = 60000;
+    int failures = 0;
+    for (int i = 0; i < N; i++)
+        if (insert_long_key(i) != MYDB_OK) failures++;
+    CHECK(failures == 0, "60000 ascending inserts succeed");
+    CHECK(btree_compute_height(&bt) == 3, "tree has 3 levels (root, internal, leaf)");
+
+    const uint16_t limit = PAGE_SIZE / 10;
+
+    /* Level below the root: the root's leftmost child, then one child
+     * per root record. All are internal pages. */
+    uint8_t *root = bp_fetch_page(&bp, &dm, TABLE_ID, bt.root_page_no);
+    uint32_t mids[64]; int n_mid = 0;
+    if (root) {
+        PageHeader rh; page_read_header(root, &rh);
+        mids[n_mid++] = rh.prev_page;
+        uint16_t n = page_dir_count(root);
+        for (uint16_t i = 0; i < n && n_mid < 64; i++) {
+            const uint8_t *r = root + page_dir_get(root, i);
+            uint16_t klen = (uint16_t)((r[0] << 8) | r[1]);
+            const uint8_t *c = r + 2 + klen;
+            mids[n_mid++] = ((uint32_t)c[0] << 24) | ((uint32_t)c[1] << 16) |
+                            ((uint32_t)c[2] << 8)  | c[3];
+        }
+        bp_unpin_page(&bp, TABLE_ID, bt.root_page_no, 0);
+    }
+    int mid_half_empty = 0;
+    for (int i = 0; i < n_mid - 1; i++)
+        if (free_bytes(mids[i]) >= limit) mid_half_empty++;
+    printf("  (%d internal pages under the root)\n", n_mid);
+    CHECK(n_mid >= 2 && mid_half_empty == 0,
+          "every internal page but the last is >90% full");
+
+    /* Leaves: start at the leftmost leaf, follow next_page. */
+    uint32_t pno = header_of(mids[0]).prev_page;
+    int leaves = 0, leaf_half_empty = 0;
+    while (pno != INVALID_PAGE) {
+        PageHeader h = header_of(pno);
+        if (h.next_page != INVALID_PAGE && free_bytes(pno) >= limit) leaf_half_empty++;
+        leaves++;
+        pno = h.next_page;
+    }
+    printf("  (%d leaves)\n", leaves);
+    CHECK(leaf_half_empty == 0, "every leaf but the last is >90% full");
+
+    /* every key still found, in order */
+    int lookup_failures = 0;
+    for (int i = 0; i < N; i += 7) {
+        Value k; memset(&k, 0, sizeof(k)); k.type = TYPE_VARCHAR;
+        char s[101];
+        snprintf(s, sizeof(s), "k%08d", i);
+        memset(s + 9, 'x', 91);
+        k.v.varchar_val.len = 100;
+        memcpy(k.v.varchar_val.data, s, 100);
+        BTreeSearchResult r;
+        if (btree_search(&bt, &k, &r) != MYDB_OK || !r.found) lookup_failures++;
+    }
+    CHECK(lookup_failures == 0, "every key found after end splits");
+
+    Cursor c; int count = 0;
+    uint8_t rec[PAGE_SIZE]; uint16_t rlen;
+    if (btree_cursor_open(&bt, &c) == MYDB_OK) {
+        while (btree_cursor_next(&c, rec, &rlen) == MYDB_OK) count++;
+        btree_cursor_close(&c);
+    }
+    CHECK(count == N, "cursor returns every row");
+
+    teardown();
+}
+
+/* ------------------------------------------------------------------ */
 
 int main(void)
 {
@@ -462,6 +586,7 @@ int main(void)
     test_random_insert_with_internal_splits();
     test_binary_search_matches_linear();
     test_binary_search_first_of_duplicates();
+    test_ascending_fills_pages();
 
     printf("\nResults: %d/%d passed\n", tests_passed, tests_run);
     return (tests_passed == tests_run) ? 0 : 1;

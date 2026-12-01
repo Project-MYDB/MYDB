@@ -601,6 +601,21 @@ int btree_insert(BTree *bt, const Value *key,
         return MYDB_OK;
     }
 
+    /*
+     * Split at the end (T-018, the PostgreSQL rule): the leaf is the last
+     * leaf of the tree and the new key is bigger than every key in it.
+     * That is the ascending-key pattern (AUTO_INCREMENT, timestamps).
+     * A middle split would leave the left half half-empty forever, since
+     * every later key is bigger and goes right. Instead the full leaf is
+     * left as it is and the new key starts a new, empty last leaf. Any
+     * other split (random keys, an UPDATE re-inserting an old key) stays
+     * a middle split.
+     */
+    PageHeader leaf_hdr;
+    page_read_header(leaf, &leaf_hdr);
+    int split_at_end = (at == page_dir_count(leaf) &&
+                        leaf_hdr.next_page == INVALID_PAGE);
+
     bp_unpin_page(bt->bp, bt->table_id, cur_pno, 0);
 
     /* Only a full page should drive us into a split. Any other error
@@ -612,8 +627,32 @@ int btree_insert(BTree *bt, const Value *key,
     uint16_t sep_klen;
     uint32_t right_pno;
 
-    if (leaf_split(bt, cur_pno, sep_key, &sep_klen, &right_pno) != MYDB_OK)
+    if (split_at_end) {
+        /* New empty last leaf after the full one; the separator is the
+         * new key, so the insert below puts the record there. */
+        uint8_t *right = bp_alloc_page(bt->bp, bt->dm, bt->table_id, &right_pno);
+        if (!right) return MYDB_ERR;
+        page_init(right, right_pno, bt->is_secondary ? PAGE_TYPE_INDEX : PAGE_TYPE_DATA);
+        PageHeader rhdr;
+        page_read_header(right, &rhdr);
+        rhdr.prev_page = cur_pno;
+        rhdr.next_page = INVALID_PAGE;
+        page_write_header(right, &rhdr);
+        bp_unpin_page(bt->bp, bt->table_id, right_pno, 1);
+
+        uint8_t *left = bp_fetch_page(bt->bp, bt->dm, bt->table_id, cur_pno);
+        if (!left) return MYDB_ERR;
+        PageHeader lhdr;
+        page_read_header(left, &lhdr);
+        lhdr.next_page = right_pno;
+        page_write_header(left, &lhdr);
+        bp_unpin_page(bt->bp, bt->table_id, cur_pno, 1);
+
+        memcpy(sep_key, enc_key, enc_len);
+        sep_klen = enc_len;
+    } else if (leaf_split(bt, cur_pno, sep_key, &sep_klen, &right_pno) != MYDB_OK) {
         return MYDB_ERR;
+    }
 
     /* Now insert the original record into the correct half */
     int cmp = btree_key_compare(enc_key, enc_len, sep_key, sep_klen, bt->key_type);
@@ -649,10 +688,37 @@ int btree_insert(BTree *bt, const Value *key,
             return MYDB_OK; /* no more splits needed */
         }
 
+        /* The split started at the end of the last leaf, so every parent
+         * on the path is the last page on its level; if the separator also
+         * goes at the end, split this parent at the end too (T-018). */
+        split_at_end = split_at_end && (pat == page_dir_count(parent));
+
         bp_unpin_page(bt->bp, bt->table_id, parent_pno, 0);
 
         /* Only split on a genuinely full parent — propagate other errors. */
         if (rc != MYDB_ERR_FULL) return rc;
+
+        if (split_at_end) {
+            /*
+             * The full parent is left as it is. A new internal page with
+             * no records takes right_pno as its leftmost child (prev_page),
+             * and sep_key is pushed up unchanged to point at it: keys
+             * >= sep_key go to the new page and on to right_pno, smaller
+             * keys stay on the old parent.
+             */
+            uint32_t new_int_pno;
+            uint8_t *new_int = bp_alloc_page(bt->bp, bt->dm, bt->table_id, &new_int_pno);
+            if (!new_int) return MYDB_ERR;
+            page_init(new_int, new_int_pno, PAGE_TYPE_INTERNAL);
+            PageHeader nhdr;
+            page_read_header(new_int, &nhdr);
+            nhdr.prev_page = right_pno;   /* leftmost child */
+            page_write_header(new_int, &nhdr);
+            bp_unpin_page(bt->bp, bt->table_id, new_int_pno, 1);
+
+            right_pno = new_int_pno;      /* sep_key stays the same */
+            continue;
+        }
 
         /* Parent is full — split it too */
         uint8_t  new_sep[MAX_VARCHAR_LEN + 2];

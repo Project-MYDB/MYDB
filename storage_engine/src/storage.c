@@ -466,7 +466,7 @@ int storage_create_table(StorageEngine *se, RelationDef *rel)
 
         uint8_t *sp = bp_fetch_page(&se->bp, &dm, 0, sec_pno);
         if (!sp) { disk_close(&dm); return MYDB_ERR; }
-        page_init(sp, sec_pno, PAGE_TYPE_DATA);
+        page_init(sp, sec_pno, PAGE_TYPE_INDEX);
         bp_unpin_page(&se->bp, 0, sec_pno, 1);
         bp_flush_table(&se->bp, 0);
         bp_evict_table(&se->bp, 0);
@@ -648,6 +648,10 @@ int storage_insert(StorageEngine *se, RelationDef *rel,
 
     for (int i = 0; i < rel->num_secondary_indexes; i++) {
         int ci = rel->secondary_col_idx[i];
+        /* NULLs are not indexed, same as the CREATE INDEX backfill. A NULL
+         * would encode as 0, take key 0 and clash with a real 0 or a
+         * second NULL (T-035). */
+        if (row->cols[ci].is_null) continue;
         uint8_t  srec[MAX_VARCHAR_LEN + 2 + 4 + 2];
         uint16_t slen = build_secondary_record(&row->cols[ci], rid, srec);
 
@@ -692,6 +696,9 @@ int storage_delete(StorageEngine *se, RelationDef *rel, RID rid)
 
     for (int i = 0; i < rel->num_secondary_indexes; i++) {
         int ci = rel->secondary_col_idx[i];
+        /* a NULL has no index entry; deleting "its" key would remove
+         * another row's entry for 0 (T-035) */
+        if (row.cols[ci].is_null) continue;
         btree_delete(&ot->secondary[i], &row.cols[ci]);
     }
 
@@ -747,8 +754,21 @@ int storage_update(StorageEngine *se, RelationDef *rel,
     int sec_changed[MAX_SECONDARY_IDX] = {0};
     for (int i = 0; i < rel->num_secondary_indexes; i++) {
         int ci = rel->secondary_col_idx[i];
-        sec_changed[i] = (value_compare(&old_row.cols[ci], &new_row->cols[ci]) != 0);
-        if (sec_changed[i]) {
+        /*
+         * Did the column change, counting NULL as its own state?
+         * value_compare() sees only the encoded value, and a NULL Value
+         * encodes as 0, so NULL -> 0 would look unchanged. NULLs have no
+         * index entry (T-035), so a change between NULL and a value must
+         * be seen.
+         */
+        const Value *old_v = &old_row.cols[ci];
+        const Value *new_v = &new_row->cols[ci];
+        if (old_v->is_null || new_v->is_null)
+            sec_changed[i] = (old_v->is_null != new_v->is_null);
+        else
+            sec_changed[i] = (value_compare(old_v, new_v) != 0);
+        /* a NULL is never a duplicate: it gets no index entry (T-035) */
+        if (sec_changed[i] && !new_row->cols[ci].is_null) {
             BTreeSearchResult res;
             if (btree_search(&ot->secondary[i], &new_row->cols[ci], &res) == MYDB_OK
                 && res.found)
@@ -759,6 +779,7 @@ int storage_update(StorageEngine *se, RelationDef *rel,
     for (int i = 0; i < rel->num_secondary_indexes; i++) {
         if (!sec_changed[i]) continue;
         int ci = rel->secondary_col_idx[i];
+        if (old_row.cols[ci].is_null) continue;   /* NULL had no entry (T-035) */
         btree_delete(&ot->secondary[i], &old_row.cols[ci]);
     }
     btree_delete(&ot->clustered, &old_pk);
@@ -773,6 +794,7 @@ int storage_update(StorageEngine *se, RelationDef *rel,
     for (int i = 0; i < rel->num_secondary_indexes; i++) {
         if (!sec_changed[i]) continue;
         int ci = rel->secondary_col_idx[i];
+        if (new_row->cols[ci].is_null) continue;  /* NULLs are not indexed (T-035) */
         uint8_t  srec[MAX_VARCHAR_LEN + 2 + 4 + 2];
         uint16_t slen = build_secondary_record(&new_row->cols[ci], new_rid, srec);
         rc = btree_insert(&ot->secondary[i], &new_row->cols[ci], srec, slen, NULL);
