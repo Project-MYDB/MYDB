@@ -351,13 +351,16 @@ int storage_init(StorageEngine *se)
     if (!se) return MYDB_ERR;
     /* No "already initialised" check here: on fresh malloc'd memory
      * se->initialized is garbage, and a non-zero value made this return
-     * without initialising anything (T-019). Callers call this once. */
+     * without initialising anything (T-019). Callers call this once, or
+     * call storage_shutdown before calling it again (bp_init allocates
+     * the LRU list and page hash, storage_shutdown frees them). */
 
     /*
      * Zero every field except the buffer pool. A memset over the whole
      * StorageEngine would also zero the pool's page bytes (64 MB), so an
      * idle partition would use its full pool in RAM. bp_init() clears the
-     * part of the pool that needs clearing (T-015).
+     * part of the pool that needs clearing (T-015), and allocates its LRU
+     * list and page hash.
      */
     memset(se->partition_path, 0, sizeof(se->partition_path));
     memset(se->open_tables,    0, sizeof(se->open_tables));
@@ -365,7 +368,7 @@ int storage_init(StorageEngine *se)
     se->initialized     = 0;
     se->last_written_dm = NULL;
 
-    bp_init(&se->bp);
+    if (bp_init(&se->bp) != MYDB_OK) return MYDB_ERR;
 
     se->initialized = 1;
     return MYDB_OK;
@@ -380,6 +383,11 @@ int storage_shutdown(StorageEngine *se)
             close_table(se, &se->open_tables[i]);
     }
 
+    /* Every table is flushed and closed; free the LRU list and page hash.
+     * The engine must not be used after this. storage_flush_all_dirty
+     * (which pctx_close reaches through pb_flush_all after this) sees
+     * initialized == 0 and does nothing. */
+    bp_destroy(&se->bp);
     se->initialized = 0;
     return MYDB_OK;
 }
@@ -1206,18 +1214,21 @@ Row *storage_get_by_rid(StorageEngine *se, RelationDef *rel, RID rid)
 /*                                                                      */
 /*  partition_manager calls this before and after DDL/DML operations   */
 /*  to compute the page delta for quota tracking:                      */
-/*    pages_before = storage_table_page_count(se, name);              */
+/*    pages_before = storage_table_page_count(se, rel);               */
 /*    storage_insert(se, rel, row, trx_id, &rid);                     */
-/*    delta = storage_table_page_count(se, name) - pages_before;      */
+/*    delta = storage_table_page_count(se, rel) - pages_before;       */
 /*    cat_track_alloc(catalog, delta * PAGE_SIZE);                     */
+/*                                                                      */
+/*  It opens the table if it is not open yet, so the count is always   */
+/*  the real file size. Returning 0 for a table not opened yet made     */
+/*  the first write after a restart charge the whole file again        */
+/*  (review finding 4, 2026-12-01).                                     */
 /* ------------------------------------------------------------------ */
 
-uint32_t storage_table_page_count(StorageEngine *se,
-                                  const char *schema_name,
-                                  const char *table_name)
+uint32_t storage_table_page_count(StorageEngine *se, const RelationDef *rel)
 {
-    if (!se || !schema_name || !table_name) return 0;
-    OpenTable *ot = find_open(se, schema_name, table_name);
+    if (!se || !rel) return 0;
+    OpenTable *ot = open_table(se, rel);
     if (!ot) return 0;
     return ot->dm.num_pages;
 }

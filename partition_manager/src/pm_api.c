@@ -96,18 +96,16 @@ static int quota_headroom(PartitionCtx *ctx, uint32_t headroom_pages)
 /*  storage_table_tree_height() accessor in a future phase.            */
 /* ------------------------------------------------------------------ */
 
-static void reconcile_growth(PartitionCtx *ctx, const char *relation_name,
+static void reconcile_growth(PartitionCtx *ctx, const RelationDef *r,
                               uint32_t pages_before)
 {
-    const char *schema = pctx_active_schema_name(ctx);
-    uint32_t pages_after =
-        storage_table_page_count(&ctx->storage, schema, relation_name);
+    uint32_t pages_after = storage_table_page_count(&ctx->storage, r);
     if (pages_after == pages_before) return;
     int32_t delta = (int32_t)(pages_after - pages_before);
 
     SchemaFile *sf = pctx_active_schema(ctx);
     if (sf) {
-        schema_bump_relation_pages(sf, relation_name, delta);
+        schema_bump_relation_pages(sf, r->relation_name, delta);
         /* Phase 3: schema_bump_relation_pages no longer persists itself —
          * mark Page 0 dirty; pm_commit/pm_rollback (or eviction) resolve it. */
         PBOuterSlot *outer = pctx_active_outer_slot(ctx);
@@ -714,13 +712,22 @@ int pm_add_index(PartitionCtx *ctx, RelationDef *rel, int col_idx)
     if (!r) return MYDB_ERR_NOT_FOUND;
 
     int rc;
+    /* A rough guard, like DML_QUOTA_HEADROOM_PAGES: how many pages the
+     * backfill takes is only known after it runs. */
     if (quota_headroom(ctx, 1) != MYDB_OK) { rc = MYDB_ERR_FULL; goto done; }
+
+    uint32_t pages_before = storage_table_page_count(&ctx->storage, r);
 
     /* Allocate root page, wire up BTree handle, and backfill all existing
      * rows into the new secondary index.  storage_add_index mutates r
      * in-place (sets secondary_root_page_no, increments num_secondary_indexes). */
     rc = storage_add_index(&ctx->storage, r, col_idx);
     if (rc != MYDB_OK) goto done;
+
+    /* Charge the pages the root and the backfill really took, not a fixed
+     * 1 page (review finding 4): bumps num_pages and used_bytes and marks
+     * Page 0 and the catalog dirty; both are flushed just below. */
+    reconcile_growth(ctx, r, pages_before);
 
     /* Mark the updated RelationDef and Page 0 dirty, then flush
      * immediately — this DDL path (unlike DML) has no autocommit
@@ -730,16 +737,14 @@ int pm_add_index(PartitionCtx *ctx, RelationDef *rel, int col_idx)
     {
         PBOuterSlot *outer = pctx_active_outer_slot(ctx);
         if (outer) pb_mark_relation_dirty(outer, r);
-        schema_bump_relation_pages(sf, r->relation_name, 1);
         if (outer) { pb_mark_page0_dirty(outer); pb_flush_slot_dirty(outer); }
     }
-    /* Phase 4: cat_track_alloc no longer persists — mark PB[0] dirty and
-     * flush immediately, same "no autocommit wrapper" reasoning as the
-     * schema-side flush just above. */
+    /* Phase 4: cat_track_alloc no longer persists — reconcile_growth above
+     * marked PB[0] dirty; flush it immediately, same "no autocommit
+     * wrapper" reasoning as the schema-side flush just above. */
     {
         Catalog *cat = pctx_catalog(ctx);
         if (cat) {
-            cat_track_alloc(cat, (int64_t)PAGE_SIZE);
             pb_mark_catalog_dirty(ctx->schema_cache);
             pb_flush_catalog_dirty(ctx->schema_cache);
         }
@@ -875,9 +880,7 @@ int pm_insert(PartitionCtx *ctx, RelationDef *rel, Row *row)
         }
     }
 
-    uint32_t pages_before = storage_table_page_count(&ctx->storage,
-                                                       r->owner_schema,
-                                                       r->relation_name);
+    uint32_t pages_before = storage_table_page_count(&ctx->storage, r);
 
     /* Snapshot root pages so we can tell, after the insert, whether any
      * B+ tree (clustered or secondary) split its root — that's the only
@@ -890,12 +893,12 @@ int pm_insert(PartitionCtx *ctx, RelationDef *rel, Row *row)
     rc = storage_insert(&ctx->storage, r, row,
                         trx_current_id(&ctx->txn_mgr), &rid);
     if (rc != MYDB_OK) {
-        reconcile_growth(ctx, rel->relation_name, pages_before);
+        reconcile_growth(ctx, r, pages_before);
         autocommit_end(ctx, auto_txn, rc);
         goto done;
     }
 
-    reconcile_growth(ctx, rel->relation_name, pages_before);
+    reconcile_growth(ctx, r, pages_before);
 
     int root_changed = (r->root_page_no != root_before);
     for (int i = 0; i < r->num_secondary_indexes && !root_changed; i++)
@@ -1041,9 +1044,7 @@ int pm_update(PartitionCtx *ctx, RelationDef *rel, RID rid, Row *new_row)
         }
     }
 
-    uint32_t pages_before = storage_table_page_count(&ctx->storage,
-                                                       r->owner_schema,
-                                                       r->relation_name);
+    uint32_t pages_before = storage_table_page_count(&ctx->storage, r);
 
     /* Snapshot root pages so we can tell, after the update, whether the
      * delete-old + insert-new reshuffle split any B+ tree's root — that's
@@ -1055,7 +1056,7 @@ int pm_update(PartitionCtx *ctx, RelationDef *rel, RID rid, Row *new_row)
     rc = storage_update(&ctx->storage, r, rid, new_row,
                         trx_current_id(&ctx->txn_mgr));
 
-    reconcile_growth(ctx, rel->relation_name, pages_before);
+    reconcile_growth(ctx, r, pages_before);
 
     if (rc == MYDB_OK) {
         int root_changed = (r->root_page_no != root_before);

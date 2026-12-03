@@ -5,9 +5,10 @@
 /* ------------------------------------------------------------------ */
 /*  LRU list helpers                                                  */
 /*                                                                    */
-/*  bp->lru is a doubly linked list of frame numbers (lru_list.h):    */
-/*  lru.head = MRU, lru.tail = LRU. Moving a frame to MRU is a few    */
-/*  writes instead of a walk and a shift of the whole array (T-017).  */
+/*  bp->lru is a doubly linked list of frame numbers                  */
+/*  (mydb_lru_list.h): lru.head = MRU, lru.tail = LRU. Moving a frame */
+/*  to MRU is a few writes instead of a walk and a shift of the whole */
+/*  array (T-017).                                                    */
 /* ------------------------------------------------------------------ */
 
 /*
@@ -16,7 +17,7 @@
  */
 static int lru_find_victim(BufferPool *bp)
 {
-    for (int fi = bp->lru.tail; fi != LRU_LIST_NONE; fi = bp->lru.prev[fi]) {
+    for (int fi = bp->lru.tail; fi != MYDB_LRU_LIST_NONE; fi = bp->lru.prev[fi]) {
         if (!bp->keys[fi].is_valid) return fi;       /* empty frame */
         if (bp->keys[fi].pin_count == 0) return fi;  /* unpinned */
     }
@@ -29,7 +30,7 @@ static int lru_find_victim(BufferPool *bp)
 /* ------------------------------------------------------------------ */
 static int find_frame(BufferPool *bp, int table_id, uint32_t page_no)
 {
-    return bp_page_hash_find(&bp->bp_page_hash, table_id, page_no);   /* -1 on miss */
+    return mydb_hash_table_find_frame(&bp->page_hash, table_id, page_no);   /* -1 on miss */
 }
 
 /*
@@ -42,7 +43,7 @@ static void bp_clear_frame(BufferPool *bp, int fi)
 {
     BPFrameKey *k = &bp->keys[fi];
     if (!k->is_valid) return;
-    bp_page_hash_remove(&bp->bp_page_hash, k->table_id, k->page_no);
+    mydb_hash_table_remove(&bp->page_hash, k->table_id, k->page_no);
     memset(k, 0, sizeof(BPFrameKey));
     bp->dm[fi] = NULL;
     bp->num_valid--;
@@ -52,7 +53,7 @@ static void bp_clear_frame(BufferPool *bp, int fi)
 /*  Public API                                                        */
 /* ------------------------------------------------------------------ */
 
-void bp_init(BufferPool *bp)
+int bp_init(BufferPool *bp)
 {
     /*
      * Zero the keys and DM pointers, but not the page bytes (T-015).
@@ -63,7 +64,9 @@ void bp_init(BufferPool *bp)
     memset(bp->keys, 0, sizeof(bp->keys));
     memset(bp->dm,   0, sizeof(bp->dm));
     bp->num_valid = 0;
-    bp_page_hash_init(&bp->bp_page_hash);   /* no frame is valid, so no entries */
+    /* no frame is valid, so no entries */
+    if (mydb_hash_table_init(&bp->page_hash, BP_HASH_BITS) != MYDB_OK)
+        return MYDB_ERR;
 
     /*
      * Initialise LRU list back to front: head N-1, N-2, ..., tail 0.
@@ -73,9 +76,19 @@ void bp_init(BufferPool *bp)
      * frames in use instead of every empty frame first (T-014). find_frame()
      * is a hash lookup now (T-017); the fill order is kept, it costs nothing.
      */
-    lru_list_init(&bp->lru);
+    if (mydb_lru_list_init(&bp->lru, BUFFER_POOL_SIZE) != MYDB_OK) {
+        mydb_hash_table_destroy(&bp->page_hash);
+        return MYDB_ERR;
+    }
     for (int f = 0; f < BUFFER_POOL_SIZE; f++)
-        lru_list_push_front(&bp->lru, f);
+        mydb_lru_list_push_front(&bp->lru, f);
+    return MYDB_OK;
+}
+
+void bp_destroy(BufferPool *bp)
+{
+    mydb_lru_list_destroy(&bp->lru);
+    mydb_hash_table_destroy(&bp->page_hash);
 }
 
 uint8_t *bp_fetch_page(BufferPool *bp, DiskManager *dm,
@@ -88,7 +101,7 @@ uint8_t *bp_fetch_page(BufferPool *bp, DiskManager *dm,
     int fi = find_frame(bp, table_id, page_no);
     if (fi >= 0) {
         bp->keys[fi].pin_count++;
-        lru_list_move_to_front(&bp->lru, fi);
+        mydb_lru_list_move_to_front(&bp->lru, fi);
         return bp->pages[fi];
     }
 
@@ -139,11 +152,11 @@ uint8_t *bp_fetch_page(BufferPool *bp, DiskManager *dm,
     k->is_dirty  = 0;
     k->is_valid  = 1;
     bp->dm[victim] = dm;
-    bp_page_hash_add(&bp->bp_page_hash, table_id, page_no, victim);
+    mydb_hash_table_add_frame(&bp->page_hash, table_id, page_no, victim);
 
     /* the frame was emptied above, so this counts it once */
     bp->num_valid++;
-    lru_list_move_to_front(&bp->lru, victim);   /* promotes victim to MRU */
+    mydb_lru_list_move_to_front(&bp->lru, victim);   /* promotes victim to MRU */
 
     return bp->pages[victim];
 }

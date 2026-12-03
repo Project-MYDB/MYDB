@@ -6,8 +6,8 @@
 
 #include "common.h"
 #include "disk_manager.h"
-#include "lru_list.h"
-#include "bp_page_hash.h"
+#include "mydb_lru_list.h"
+#include "mydb_hash_table.h"
 
 /*
  * buffer_pool.h — LRU page cache
@@ -31,8 +31,8 @@
  * One cache frame is split over three arrays: frame i is keys[i],
  * pages[i] and dm[i]. find_frame() and lru_find_victim() read only the
  * keys, so a lookup walks a small packed array instead of jumping 16 KB
- * from one frame to the next (T-015). find_frame() now asks bp_page_hash
- * instead of walking the keys (T-017).
+ * from one frame to the next (T-015). find_frame() now asks the page
+ * hash (bp->page_hash) instead of walking the keys (T-017).
  */
 
 /*
@@ -55,6 +55,16 @@ static_assert(sizeof(BPFrameKey) == 16, "BPFrameKey must stay 16 bytes");
 /* OS page size the frame bytes are aligned to (see pages[] below). */
 #define BP_PAGE_ALIGN 4096
 
+/*
+ * Page hash size: 2^BP_HASH_BITS slots, twice the buffer pool or more.
+ * The pool holds at most BUFFER_POOL_SIZE pages, so at least half the
+ * slots are always empty, even with a full pool (see mydb_hash_table.h).
+ * 8192 slots x 16 B = 128 KB.
+ */
+#define BP_HASH_BITS 13
+static_assert((1 << BP_HASH_BITS) >= 2 * BUFFER_POOL_SIZE,
+              "page hash must have at least twice as many slots as frames");
+
 /* The buffer pool — BUFFER_POOL_SIZE frames, LRU eviction */
 typedef struct {
     BPFrameKey   keys[BUFFER_POOL_SIZE];
@@ -69,14 +79,16 @@ typedef struct {
      * LRU list of frame numbers, a doubly linked list (T-017).
      * lru.head = most-recently-used frame (MRU)
      * lru.tail = least-recently-used frame (LRU)
-     * See lru_list.h.
+     * Its arrays are allocated by bp_init, freed by bp_destroy.
+     * See mydb_lru_list.h.
      */
-    LruList      lru;
+    MydbLruList   lru;
     /*
      * (table_id, page_no) -> frame, for every valid frame (T-017).
-     * Holds exactly the frames with keys[i].is_valid == 1. See bp_page_hash.h.
+     * Holds exactly the frames with keys[i].is_valid == 1. Its slots are
+     * allocated by bp_init, freed by bp_destroy. See mydb_hash_table.h.
      */
-    BPPageHash   bp_page_hash;
+    MydbHashTable page_hash;
     int      num_valid; /* number of frames currently in use */
 } BufferPool;
 
@@ -84,9 +96,16 @@ typedef struct {
 /*  Functions                                                           */
 /* ------------------------------------------------------------------ */
 
-/* Zero the frame keys and DM pointers, reset the LRU list.
- * The page bytes are not zeroed: a frame is only read after a load fills it. */
-void bp_init(BufferPool *bp);
+/* Zero the frame keys and DM pointers, allocate and fill the LRU list,
+ * allocate the page hash. The page bytes are not zeroed: a frame is only
+ * read after a load fills it. Returns MYDB_ERR if an allocation fails
+ * (nothing is left allocated then). Call bp_destroy before calling it
+ * again on the same pool, or the old list and hash leak. */
+int bp_init(BufferPool *bp);
+
+/* Free the LRU list and the page hash. Does not flush: the caller
+ * flushes first if dirty pages should be kept. Safe to call twice. */
+void bp_destroy(BufferPool *bp);
 
 /*
  * Fetch a page. On hit: increments pin_count, moves to MRU, returns

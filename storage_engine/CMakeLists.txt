@@ -1,8 +1,6 @@
 add_library(storage_engine STATIC
     src/disk_manager.c
     src/page.c
-    src/lru_list.c
-    src/bp_page_hash.c
     src/buffer_pool.c
     src/btree.c
     src/relation_def.c

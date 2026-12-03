@@ -65,6 +65,7 @@ static void setup_two(void)
 
 static void teardown(void)
 {
+    bp_destroy(&bp);
     disk_close(&dm_a);
     disk_close(&dm_b);
     unlink(TEST_FILE_A);
@@ -88,6 +89,7 @@ static void test_init(void)
     CHECK(local_tm.num_open == 0,      "no open tables after init");
     CHECK(trx_is_active(&local_tm) == 0, "trx_is_active returns 0");
     CHECK(trx_current_id(&local_tm) == 0, "current_id returns 0");
+    bp_destroy(&local_bp);
 }
 
 static void test_begin_commit(void)

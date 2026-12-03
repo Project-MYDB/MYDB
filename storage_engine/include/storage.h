@@ -90,14 +90,17 @@ struct Row {
 /*  Lifecycle                                                           */
 /* ------------------------------------------------------------------ */
 
-/* Initialise the storage engine: zero state, init buffer pool.
- * Call once per PartitionCtx after allocating it. The memory may hold
- * garbage (malloc); every field is set here. Calling it again on a live
- * engine resets it and loses its open tables. */
+/* Initialise the storage engine: zero state, init buffer pool (which
+ * allocates its LRU list and page hash). Returns MYDB_ERR if that
+ * allocation fails. Call once per PartitionCtx after allocating it. The
+ * memory may hold garbage (malloc); every field is set here. To use it
+ * again, call storage_shutdown first: calling it again on a live engine
+ * loses its open tables and leaks the buffer pool's list and hash. */
 int storage_init(StorageEngine *se);
 
-/* Flush all dirty pages and close all open table handles.
- * Call before freeing the PartitionCtx. */
+/* Flush all dirty pages, close all open table handles, and free the
+ * buffer pool's LRU list and page hash. Call before freeing the
+ * PartitionCtx. */
 int storage_shutdown(StorageEngine *se);
 
 /* Flush every dirty page without closing tables.
@@ -199,11 +202,10 @@ Row *storage_get_by_rid(StorageEngine *se, RelationDef *rel, RID rid);
 /*  Page-count query (used by partition_manager to track quota delta)  */
 /* ------------------------------------------------------------------ */
 
-/* Return the current on-disk page count for (schema_name, table_name), or
- * 0 if the table is not open (caller should open it first). */
-uint32_t storage_table_page_count(StorageEngine *se,
-                                  const char *schema_name,
-                                  const char *table_name);
+/* Return the current on-disk page count of rel's table file. Opens the
+ * table if it is not open yet. Returns 0 only if the file cannot be
+ * opened. */
+uint32_t storage_table_page_count(StorageEngine *se, const RelationDef *rel);
 
 #ifdef __cplusplus
 }

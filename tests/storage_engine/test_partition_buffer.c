@@ -191,6 +191,7 @@ static void test_get_load_and_hit(void)
     CHECK(pb->n_loaded == 1, "still just 1 loaded — hit did not re-insert");
 
     pb_destroy(pb);
+    storage_shutdown(se);   /* frees the buffer pool's list and hash */
     free(pb); free(se);
     cleanup();
 }
@@ -233,6 +234,7 @@ static void test_outer_eviction_basic(void)
     CHECK(pb_find(pb, "e8") != NULL, "new schema e8 is now cached");
 
     pb_destroy(pb);
+    storage_shutdown(se);   /* frees the buffer pool's list and hash */
     free(pb); free(se);
     cleanup();
 }
@@ -275,6 +277,7 @@ static void test_outer_eviction_skips_pinned(void)
 
     pb_unpin_relation(slot0, pinned);
     pb_destroy(pb);
+    storage_shutdown(se);   /* frees the buffer pool's list and hash */
     free(pb); free(se);
     cleanup();
 }
@@ -321,6 +324,7 @@ static void test_outer_fail_fast_when_all_pinned(void)
         pb_unpin_relation(s, pinned[i]);
     }
     pb_destroy(pb);
+    storage_shutdown(se);   /* frees the buffer pool's list and hash */
     free(pb); free(se);
     cleanup();
 }
@@ -370,6 +374,7 @@ static void test_inner_eviction(void)
 
     pb_unpin_relation(slot, r32);
     pb_destroy(pb);
+    storage_shutdown(se);   /* frees the buffer pool's list and hash */
     free(pb); free(se);
     cleanup();
 }
@@ -415,6 +420,7 @@ static void test_inner_eviction_skips_pinned(void)
 
     pb_unpin_relation(slot, held);
     pb_destroy(pb);
+    storage_shutdown(se);   /* frees the buffer pool's list and hash */
     free(pb); free(se);
     cleanup();
 }
@@ -446,6 +452,7 @@ static void test_inner_fail_fast_when_all_pinned(void)
 
     for (int i = 0; i < 32; i++) pb_unpin_relation(slot, held[i]);
     pb_destroy(pb);
+    storage_shutdown(se);   /* frees the buffer pool's list and hash */
     free(pb); free(se);
     cleanup();
 }
@@ -480,6 +487,7 @@ static void test_invalidate_page(void)
     pb_unpin_relation(slot, r2);
 
     pb_destroy(pb);
+    storage_shutdown(se);   /* frees the buffer pool's list and hash */
     free(pb); free(se);
     cleanup();
 }
@@ -527,6 +535,7 @@ static void test_remove_resets_cache(void)
           "no stale residency carried over from the removed schema");
 
     pb_destroy(pb);
+    storage_shutdown(se);   /* frees the buffer pool's list and hash */
     free(pb); free(se);
     cleanup();
 }
@@ -562,6 +571,7 @@ static void test_mark_dirty_flags(void)
     pb_unpin_relation(slot, r);
 
     pb_destroy(pb);
+    storage_shutdown(se);   /* frees the buffer pool's list and hash */
     free(pb); free(se);
     cleanup();
 }
@@ -609,6 +619,7 @@ static void test_flush_slot_dirty_persists_and_clears(void)
     schema_close(&check);
 
     pb_destroy(pb);
+    storage_shutdown(se);   /* frees the buffer pool's list and hash */
     free(pb); free(se);
     cleanup();
 }
@@ -657,6 +668,7 @@ static void test_discard_slot_dirty_reverts_and_clears(void)
     pb_unpin_relation(slot, r2);
 
     pb_destroy(pb);
+    storage_shutdown(se);   /* frees the buffer pool's list and hash */
     free(pb); free(se);
     cleanup();
 }
@@ -707,6 +719,7 @@ static void test_outer_eviction_flushes_dirty_slot(void)
     schema_close(&check);
 
     pb_destroy(pb);
+    storage_shutdown(se);   /* frees the buffer pool's list and hash */
     free(pb); free(se);
     cleanup();
 }
@@ -754,6 +767,7 @@ static void test_inner_eviction_flushes_dirty_frame(void)
           "dirty auto_incr_counter was flushed before inner eviction reclaimed the frame");
 
     pb_destroy(pb);
+    storage_shutdown(se);   /* frees the buffer pool's list and hash */
     free(pb); free(se);
     cleanup();
 }

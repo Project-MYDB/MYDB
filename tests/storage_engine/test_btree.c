@@ -33,6 +33,7 @@ static void setup(void)
 static void teardown(void)
 {
     bp_flush_table(&bp, TABLE_ID);
+    bp_destroy(&bp);
     disk_close(&dm);
     unlink(TEST_FILE);
 }
@@ -264,6 +265,7 @@ static void test_varchar_key(void)
     CHECK(ordered,    "varchar scan is in alphabetical order");
 
     bp_flush_table(&bp, TABLE_ID);
+    bp_destroy(&bp);
     disk_close(&dm);
     unlink(TEST_FILE);
 }

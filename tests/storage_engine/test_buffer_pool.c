@@ -57,6 +57,7 @@ static void test_fetch_and_unpin(void)
     CHECK(bp_unpin_page(&bp, TABLE_ID, pno, 0) == MYDB_OK, "unpin succeeds");
 
     disk_close(&dm);
+    bp_destroy(&bp);
 }
 
 static void test_dirty_flush(void)
@@ -89,6 +90,7 @@ static void test_dirty_flush(void)
           "dirty data persisted to disk");
 
     disk_close(&dm);
+    bp_destroy(&bp);
 }
 
 static void test_cache_hit(void)
@@ -114,6 +116,7 @@ static void test_cache_hit(void)
     bp_unpin_page(&bp, TABLE_ID, pno, 0);
 
     disk_close(&dm);
+    bp_destroy(&bp);
 }
 
 static void test_lru_eviction(void)
@@ -146,6 +149,7 @@ static void test_lru_eviction(void)
     bp_unpin_page(&bp, TABLE_ID, BUFFER_POOL_SIZE + 1, 0);
 
     disk_close(&dm);
+    bp_destroy(&bp);
 }
 
 /* A fresh pool fills from frame 0 upward: page 1 -> frame 0, page 2 ->
@@ -174,6 +178,7 @@ static void test_fill_from_frame0(void)
     }
 
     disk_close(&dm);
+    bp_destroy(&bp);
 }
 
 /* The LRU order: a hit moves a page to MRU, and the next miss evicts the
@@ -224,7 +229,7 @@ static void test_lru_order(void)
 
     /* Walk the list both ways: every frame once, links agree */
     int n = 0, ok = 1, prev = -1;
-    for (int f = bp.lru.head; f != LRU_LIST_NONE && n <= BUFFER_POOL_SIZE; f = bp.lru.next[f]) {
+    for (int f = bp.lru.head; f != MYDB_LRU_LIST_NONE && n <= BUFFER_POOL_SIZE; f = bp.lru.next[f]) {
         if (bp.lru.prev[f] != prev) ok = 0;
         prev = f;
         n++;
@@ -233,6 +238,7 @@ static void test_lru_order(void)
           "LRU list holds every frame once, prev/next links agree");
 
     disk_close(&dm);
+    bp_destroy(&bp);
 }
 
 /* A miss whose load fails (bad checksum) must leave the victim frame
@@ -285,6 +291,7 @@ static void test_failed_load_empties_victim(void)
     bp_unpin_page(&bp, TABLE_ID, 1, 0);
 
     disk_close(&dm);
+    bp_destroy(&bp);
 }
 
 /* bp_evict_table drops the table's pages from the hash too: a later
@@ -310,6 +317,7 @@ static void test_evict_table_clears_hash(void)
           "the evicted page is no longer found");
 
     disk_close(&dm);
+    bp_destroy(&bp);
 }
 
 /* storage_init on garbage memory (malloc) must still initialise the
@@ -357,6 +365,7 @@ static void test_init_keeps_page_bytes(void)
     CHECK(bp.pages[0][0] == 0xAA && bp.pages[0][PAGE_SIZE - 1] == 0xAA &&
           bp.pages[BUFFER_POOL_SIZE - 1][0] == 0xAA,
           "bp_init leaves the page bytes untouched");
+    bp_destroy(&bp);
 }
 
 static void test_page0_rejected(void)
@@ -375,6 +384,7 @@ static void test_page0_rejected(void)
           "bp_fetch_page(page 0) returns NULL");
 
     disk_close(&dm);
+    bp_destroy(&bp);
 }
 
 static void test_alloc_page(void)
@@ -409,6 +419,7 @@ static void test_alloc_page(void)
           "alloc_page data flushed correctly");
 
     disk_close(&dm);
+    bp_destroy(&bp);
 }
 
 /* ------------------------------------------------------------------ */
