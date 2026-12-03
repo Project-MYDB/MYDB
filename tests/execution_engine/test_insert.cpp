@@ -6,6 +6,11 @@
  * table. In autocommit the rollback hid it; inside BEGIN ... COMMIT the
  * row stayed and COMMIT wrote it. Now nothing is changed.
  *
+ * A new table (step 2a of review finding 5, 2026-12-03): CREATE TABLE
+ * makes one empty root per tree, under the table's real id, and the
+ * commit writes them. The empty table must read correctly, take its first
+ * insert, and keep its roots across a restart.
+ *
  * Drives the full engine through engine_execute_sql(), like test_joins.
  */
 
@@ -139,6 +144,54 @@ static void test_survives_restart(void)
     check_untouched("after restart");
 }
 
+/* n (id PK, a UNIQUE, g indexed), created empty: no root page yet */
+static void create_n(void)
+{
+    sql("DROP TABLE n;");
+    sql("CREATE TABLE n (id INT PRIMARY KEY, a INT UNIQUE, g INT);");
+    sql("CREATE INDEX ON n(g);");
+}
+
+static void test_new_table_first_insert(void)
+{
+    printf("\n[a new table: empty roots made at CREATE TABLE]\n");
+    create_n();
+    CHECK(count_of("SELECT COUNT(*) FROM n;") == 0, "new table: full scan finds nothing");
+    CHECK(count_of("SELECT COUNT(*) FROM n WHERE id = 1;") == 0, "new table: PK lookup finds nothing");
+    CHECK(count_of("SELECT COUNT(*) FROM n WHERE a = 10;") == 0, "new table: UNIQUE lookup finds nothing");
+    CHECK(count_of("SELECT COUNT(*) FROM n WHERE g = 1;") == 0, "new table: index lookup finds nothing");
+
+    /* the first insert goes into the empty roots */
+    CHECK(sql("INSERT INTO n VALUES (1, 10, 1);") == MYDB_OK, "first insert");
+    CHECK(sql("INSERT INTO n VALUES (2, 10, 1);") != MYDB_OK, "UNIQUE still enforced");
+    for (int i = 3; i <= 500; i++)
+        sqlf("INSERT INTO n VALUES (%d, %d, %d);", i, 10 * i, i % 4);
+    CHECK(count_of("SELECT COUNT(*) FROM n;") == 499, "499 rows");
+    CHECK(count_of("SELECT COUNT(*) FROM n WHERE a = 2500;") == 1, "UNIQUE lookup finds a row");
+    CHECK(count_of("SELECT COUNT(*) FROM n WHERE g = 1;") == 125, "index lookup finds 125 rows");
+
+    /* the roots were saved with the inserts */
+    engine_close(&g_eng);
+    CHECK(engine_start(TEST_ROOT, TEST_USER, TEST_PASS, &g_eng) == MYDB_OK, "engine restarted");
+    sql("USE idb;");
+    CHECK(count_of("SELECT COUNT(*) FROM n;") == 499, "after restart: 499 rows");
+    CHECK(count_of("SELECT COUNT(*) FROM n WHERE id = 7;") == 1 &&
+          count_of("SELECT COUNT(*) FROM n WHERE a = 70;") == 1 &&
+          count_of("SELECT COUNT(*) FROM n WHERE g = 3;") == 125,
+          "after restart: PK, UNIQUE and index lookups work");
+
+    /* a new table whose first insert comes only after a restart */
+    sql("DROP TABLE m;");
+    sql("CREATE TABLE m (id INT PRIMARY KEY, a INT UNIQUE);");
+    engine_close(&g_eng);
+    engine_start(TEST_ROOT, TEST_USER, TEST_PASS, &g_eng);
+    sql("USE idb;");
+    CHECK(count_of("SELECT COUNT(*) FROM m;") == 0, "empty table read after a restart");
+    CHECK(sql("INSERT INTO m VALUES (1, 1);") == MYDB_OK &&
+          count_of("SELECT COUNT(*) FROM m WHERE a = 1;") == 1,
+          "first insert after a restart");
+}
+
 int main(void)
 {
     printf("=== test_insert ===\n");
@@ -158,6 +211,7 @@ int main(void)
     test_autocommit();
     test_in_transaction();
     test_survives_restart();
+    test_new_table_first_insert();
 
     engine_close(&g_eng);
     rm_rf(TEST_ROOT);

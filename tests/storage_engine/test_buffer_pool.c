@@ -10,7 +10,7 @@
 #include "storage.h"
 
 #define TEST_FILE "/tmp/mydb_test_bp.mydb"
-#define TABLE_ID  0
+#define TABLE_ID  1   /* ids start at 1; 0 marks an empty hash slot */
 
 static int tests_run    = 0;
 static int tests_passed = 0;

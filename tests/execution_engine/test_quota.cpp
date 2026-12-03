@@ -12,6 +12,9 @@
  * Every check compares a change in used_bytes or num_pages with the
  * change in the table file's real size, read with stat().
  *
+ * CREATE TABLE writes page 0 only, with no root page (review finding 5,
+ * step 2a): it charges nothing, and the first insert charges the root.
+ *
  * Drives the full engine through engine_execute_sql(), like test_insert.
  */
 
@@ -103,6 +106,24 @@ static Snap snap(const char *table)
     snprintf(path, sizeof(path), "%s/%s/%s.mydb", g_part, TEST_DB, table);
     if (stat(path, &st) == 0) s.file_pages = (long)(st.st_size / PAGE_SIZE);
     return s;
+}
+
+/* The table's root page numbers as saved in __schema.mydb: the
+ * clustered root, then the first secondary root (or INVALID_PAGE). */
+static void saved_roots(const char *table, uint32_t *clustered, uint32_t *secondary)
+{
+    *clustered = *secondary = INVALID_PAGE;
+    char path[1024];
+    SchemaFile sf;
+    snprintf(path, sizeof(path), "%s/%s/__schema.mydb", g_part, TEST_DB);
+    if (schema_open(path, &sf) != MYDB_OK) return;
+    RelationEntry *e = schema_find_relation_stat(&sf, table);
+    RelationDef def;
+    if (e && schema_load_relation_page(&sf, e->page_no, &def) == MYDB_OK) {
+        *clustered = def.root_page_no;
+        if (def.num_secondary_indexes > 0) *secondary = def.secondary_root_page_no[0];
+    }
+    schema_close(&sf);
 }
 
 /* used_bytes and num_pages moved by exactly as much as the file did */
@@ -237,6 +258,37 @@ static void test_create_index(void)
     check_follows_file(a, b, "CREATE INDEX, empty table");
 }
 
+static void test_create_table(void)
+{
+    printf("\n[CREATE TABLE: page 0 + an empty root per tree, charged at create]\n");
+    sql("DROP TABLE c;");
+    Snap a = snap("c");   /* no table yet: the catalog only */
+    CHECK(sql("CREATE TABLE c (id INT PRIMARY KEY, a INT UNIQUE, v VARCHAR(100));") == MYDB_OK,
+          "CREATE TABLE with a UNIQUE column");
+    Snap b = snap("c");
+    CHECK(b.file_pages == 3, "the new file is page 0 + two roots (clustered + UNIQUE)");
+    CHECK((int64_t)(b.used - a.used) == 2 * PAGE_SIZE, "CREATE TABLE charges the two roots, not page 0");
+    CHECK(b.num_pages == 2, "num_pages counts the two roots");
+
+    a = b;
+    CHECK(sql("INSERT INTO c VALUES (1, 1, 'x');") == MYDB_OK, "first insert");
+    b = snap("c");
+    CHECK(b.file_pages == 3, "first insert goes into the roots: the file does not grow");
+    check_follows_file(a, b, "first insert");
+
+    /* Both roots split (several times); their page numbers stay the ones
+     * CREATE TABLE saved, also after a restart. */
+    uint32_t c0, s0, c1, s1;
+    saved_roots("c", &c0, &s0);
+    for (int i = 2; i <= 3000; i++)
+        sqlf("INSERT INTO c VALUES (%d, %d, 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx');", i, i);
+    restart();
+    saved_roots("c", &c1, &s1);
+    CHECK(c0 != INVALID_PAGE && s0 != INVALID_PAGE, "CREATE TABLE saved both roots");
+    CHECK(c1 == c0 && s1 == s0, "after 3000 inserts and a restart the saved roots are unchanged");
+    CHECK(snap("c").file_pages > 10, "the trees grew past their roots");
+}
+
 int main(void)
 {
     printf("=== test_quota ===\n");
@@ -270,6 +322,7 @@ int main(void)
     test_many_restarts();
     test_growth_after_restart();
     test_create_index();
+    test_create_table();
 
     engine_close(&g_eng);
     rm_rf(TEST_ROOT);

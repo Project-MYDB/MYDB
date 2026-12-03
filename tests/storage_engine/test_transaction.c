@@ -15,8 +15,8 @@
 
 #define TEST_FILE_A  "/tmp/mydb_test_trx_a.mydb"
 #define TEST_FILE_B  "/tmp/mydb_test_trx_b.mydb"
-#define TABLE_A  0
-#define TABLE_B  1
+#define TABLE_A  1   /* ids start at 1; 0 marks an empty hash slot */
+#define TABLE_B  2
 
 static int tests_run    = 0;
 static int tests_passed = 0;

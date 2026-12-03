@@ -7,7 +7,7 @@
 #include "page.h"
 
 #define TEST_FILE "/tmp/mydb_test_btree.mydb"
-#define TABLE_ID  0
+#define TABLE_ID  1   /* ids start at 1; 0 marks an empty hash slot */
 
 static int tests_run    = 0;
 static int tests_passed = 0;
@@ -694,6 +694,93 @@ static void test_ascending_fills_pages(void)
     teardown();
 }
 
+/*
+ * A root split keeps the root's page number: the root's contents move
+ * to a new page and the root page becomes the parent. Fill a tree to 3
+ * levels (the root splits twice), in ascending and in random order, and
+ * check the root never moved, every key is found, the scan is complete
+ * and the leaf chain links both ways.
+ */
+static void root_keeps_its_page(int random_order)
+{
+    unlink(TEST_FILE);
+    disk_create(&dm, TEST_FILE);
+    bp_init(&bp);
+    btree_init(&bt, &bp, &dm, TABLE_ID, INVALID_PAGE, TYPE_VARCHAR, TYPE_VARCHAR, 0);
+
+    const int N = 30000;
+    int *keys = malloc(sizeof(int) * N);
+    for (int i = 0; i < N; i++) keys[i] = i;
+    if (random_order) {
+        srand(777);
+        for (int i = N - 1; i > 0; i--) {
+            int j = rand() % (i + 1);
+            int t = keys[i]; keys[i] = keys[j]; keys[j] = t;
+        }
+    }
+
+    int failures = insert_long_key(keys[0]) != MYDB_OK;
+    uint32_t root = bt.root_page_no;
+    int moved = 0;
+    for (int i = 1; i < N; i++) {
+        if (insert_long_key(keys[i]) != MYDB_OK) failures++;
+        if (bt.root_page_no != root) moved++;
+    }
+    CHECK(failures == 0, "every insert succeeds");
+    CHECK(btree_compute_height(&bt) >= 3, "the tree has 3 levels (the root split twice)");
+    CHECK(moved == 0 && bt.root_page_no == root, "the root page number never changed");
+    CHECK(header_of(root).page_type == PAGE_TYPE_INTERNAL, "the root page is now internal");
+
+    int lookup_failures = 0;
+    for (int i = 0; i < N; i += 3) {
+        Value k; memset(&k, 0, sizeof(k)); k.type = TYPE_VARCHAR;
+        char s[101];
+        snprintf(s, sizeof(s), "k%08d", i);
+        memset(s + 9, 'x', 91);
+        k.v.varchar_val.len = 100;
+        memcpy(k.v.varchar_val.data, s, 100);
+        BTreeSearchResult r;
+        if (btree_search(&bt, &k, &r) != MYDB_OK || !r.found) lookup_failures++;
+    }
+    CHECK(lookup_failures == 0, "every key found");
+
+    Cursor c; int count = 0, ordered = 1;
+    uint8_t rec[PAGE_SIZE], prev[PAGE_SIZE]; uint16_t rlen, plen = 0;
+    if (btree_cursor_open(&bt, &c) == MYDB_OK) {
+        while (btree_cursor_next(&c, rec, &rlen) == MYDB_OK) {
+            if (count > 0 && memcmp(prev, rec, rlen < plen ? rlen : plen) >= 0) ordered = 0;
+            memcpy(prev, rec, rlen); plen = rlen;
+            count++;
+        }
+        btree_cursor_close(&c);
+    }
+    CHECK(count == N && ordered, "the scan returns every row, in order");
+
+    /* Leftmost leaf: follow leftmost children down from the root. */
+    uint32_t pno = root;
+    while (header_of(pno).page_type == PAGE_TYPE_INTERNAL) pno = header_of(pno).prev_page;
+    int bad_links = 0;
+    uint32_t prev_pno = INVALID_PAGE;
+    while (pno != INVALID_PAGE) {
+        PageHeader h = header_of(pno);
+        if (h.prev_page != prev_pno) bad_links++;
+        prev_pno = pno;
+        pno = h.next_page;
+    }
+    CHECK(bad_links == 0, "every leaf's prev_page points at the leaf before it");
+
+    free(keys);
+    teardown();
+}
+
+static void test_root_keeps_its_page(void)
+{
+    printf("\n[test_root_keeps_its_page: ascending]\n");
+    root_keeps_its_page(0);
+    printf("\n[test_root_keeps_its_page: random]\n");
+    root_keeps_its_page(1);
+}
+
 /* ------------------------------------------------------------------ */
 
 int main(void)
@@ -710,6 +797,7 @@ int main(void)
     test_binary_search_first_of_duplicates();
     test_duplicates_span_leaves();
     test_ascending_fills_pages();
+    test_root_keeps_its_page();
 
     printf("\nResults: %d/%d passed\n", tests_passed, tests_run);
     return (tests_passed == tests_run) ? 0 : 1;

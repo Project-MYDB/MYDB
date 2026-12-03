@@ -46,6 +46,7 @@ static RelationDef make_def(int with_index)
     memset(&r, 0, sizeof(r));
     strncpy(r.relation_name, TABLE, MAX_TABLE_NAME - 1);
     strncpy(r.owner_schema, SCHEMA, sizeof(r.owner_schema) - 1);
+    r.table_id = 1;   /* ids start at 1; 0 marks an empty hash slot */
     r.num_columns = 3;
     strncpy(r.columns[0].name, "id", MAX_COLUMN_NAME - 1);
     r.columns[0].type           = TYPE_INT;

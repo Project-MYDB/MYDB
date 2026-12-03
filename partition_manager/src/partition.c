@@ -161,8 +161,10 @@ int cat_create(const char *path, uint32_t partition_id, uint32_t owner_id,
     out->header.quota_bytes   = quota_bytes;
     out->header.used_bytes    = 0;
     out->header.num_schemas   = 0;
-    out->header.next_table_id = 1;   /* 0 stays reserved (matches the
-                                       * buffer pool's temp-id convention) */
+    out->header.next_table_id = 1;   /* 0 stays reserved: it marks an empty
+                                       * slot in mydb_hash_table (the buffer
+                                       * pool's page hash). It used to be the
+                                       * buffer pool's temp id in CREATE TABLE */
     out->header.next_schema_id = 1;  /* same reserved-0 convention */
 
     int rc = cat_save(out);

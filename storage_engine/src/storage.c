@@ -431,23 +431,46 @@ void storage_set_context(StorageEngine *se,
 /* ------------------------------------------------------------------ */
 
 /*
- * Create a new relation file and allocate its B+ tree root page(s).
- * Fills in rel->root_page_no and rel->secondary_root_page_no[].
+ * Create a new relation file: page 0 (the file header), then one empty
+ * root page per B+ tree (the clustered tree and each UNIQUE index). An
+ * empty tree is a root leaf with no user records (page_init: header,
+ * infimum, supremum), so the root exists before any row does. A root is
+ * made once, here, and never moves afterwards, so its page number in rel
+ * is final.
+ *
+ * The roots are made through the buffer pool under the table's real id
+ * and left dirty: the commit that ends the CREATE TABLE writes them
+ * (pm_create_table runs as a transaction), the same as any other page.
+ * Nothing is flushed here.
+ *
+ * Earlier this allocated every root here and loaded it into the buffer
+ * pool under a temporary table id 0, from the first version when a table
+ * only got its id when it was opened, then flushed and evicted id 0 at
+ * once. The id is now assigned before this call (pm_create_table,
+ * cat_alloc_table_id), so the temporary id is gone.
+ *
+ * Sets rel->root_page_no and rel->secondary_root_page_no[].
  *
  * v3: no quota checking and no SchemaFile/Catalog side-effects here.
  * partition_manager is responsible for:
- *   - Checking quota headroom before calling.
+ *   - Checking quota headroom before calling (one page per root).
  *   - Calling schema_add_relation() after this returns.
- *   - Updating cat_track_alloc() with (pages_allocated * PAGE_SIZE).
+ *   - Charging the root pages to the quota (reconcile_growth); page 0 is
+ *     not charged.
  *
- * Pre-check quota: clustered root + one root per secondary index.
+ * Page 0 is still written directly here (disk_create / disk_write_header),
+ * not through the buffer pool. It moves into the buffer pool, as a normal
+ * page, with the common page header.
  */
 int storage_create_table(StorageEngine *se, RelationDef *rel)
 {
     if (!se || !se->initialized || !rel) return MYDB_ERR;
     if (rel->owner_schema[0] == '\0') return MYDB_ERR_PERM;
 
+    /* No root yet: open_table below sets up the trees from these. */
     rel->root_page_no = INVALID_PAGE;
+    for (int i = 0; i < rel->num_secondary_indexes; i++)
+        rel->secondary_root_page_no[i] = INVALID_PAGE;
 
     char path[512];
     if (build_path(se, path, sizeof(path),
@@ -462,45 +485,47 @@ int storage_create_table(StorageEngine *se, RelationDef *rel)
      * and already stamped on rel before this call — stash it in the file's
      * own header too, so an orphaned .mydb file can self-identify. */
     FileHeader fh;
-    disk_read_header(&dm, &fh);
-    fh.table_id = rel->table_id;
-    if (rel->columns[rel->pk_col_idx].is_auto_increment)
-        fh.flags |= FILEHDR_FLAG_AUTO_INCREMENT;
-    disk_write_header(&dm, &fh);
-
-    /* Allocate the clustered root page via disk_alloc_page (raw allocator,
-     * no quota tracking — partition_manager tracks the quota delta).
-     * bp_fetch_page brings the new page into a frame so we can initialise it. */
-    uint32_t root_pno;
-    int rc = disk_alloc_page(&dm, &root_pno);
-    if (rc != MYDB_OK) { disk_close(&dm); return rc; }
-
-    uint8_t *root_page = bp_fetch_page(&se->bp, &dm, 0 /*temp id*/, root_pno);
-    if (!root_page) { disk_close(&dm); return MYDB_ERR; }
-    page_init(root_page, root_pno, PAGE_TYPE_DATA);
-    bp_unpin_page(&se->bp, 0, root_pno, 1);
-    bp_flush_table(&se->bp, 0);
-    bp_evict_table(&se->bp, 0);
-
-    rel->root_page_no = root_pno;
-
-    /* Same pattern for each secondary index root. */
-    for (int i = 0; i < rel->num_secondary_indexes; i++) {
-        uint32_t sec_pno;
-        rc = disk_alloc_page(&dm, &sec_pno);
-        if (rc != MYDB_OK) { disk_close(&dm); return rc; }
-
-        uint8_t *sp = bp_fetch_page(&se->bp, &dm, 0, sec_pno);
-        if (!sp) { disk_close(&dm); return MYDB_ERR; }
-        page_init(sp, sec_pno, PAGE_TYPE_INDEX);
-        bp_unpin_page(&se->bp, 0, sec_pno, 1);
-        bp_flush_table(&se->bp, 0);
-        bp_evict_table(&se->bp, 0);
-        rel->secondary_root_page_no[i] = sec_pno;
+    int rc = disk_read_header(&dm, &fh);
+    if (rc == MYDB_OK) {
+        fh.table_id = rel->table_id;
+        if (rel->columns[rel->pk_col_idx].is_auto_increment)
+            fh.flags |= FILEHDR_FLAG_AUTO_INCREMENT;
+        rc = disk_write_header(&dm, &fh);
     }
 
     disk_close(&dm);
+    if (rc != MYDB_OK) { disk_destroy(path); return MYDB_ERR; }
+
+    /* Open the table under its real id: the roots are made with the
+     * open table's DiskManager, the one the buffer pool writes through. */
+    OpenTable *ot = open_table(se, rel);
+    if (!ot) { disk_destroy(path); return MYDB_ERR; }
+
+    /* The clustered root, then one root per UNIQUE index, each an empty
+     * leaf, left dirty for the commit to write. */
+    uint32_t pno;
+    uint8_t *page = bp_alloc_page(&se->bp, &ot->dm, ot->id, &pno);
+    if (!page) goto fail;
+    page_init(page, pno, PAGE_TYPE_DATA);
+    bp_unpin_page(&se->bp, ot->id, pno, 1);
+    rel->root_page_no          = pno;
+    ot->clustered.root_page_no = pno;
+
+    for (int i = 0; i < rel->num_secondary_indexes; i++) {
+        page = bp_alloc_page(&se->bp, &ot->dm, ot->id, &pno);
+        if (!page) goto fail;
+        page_init(page, pno, PAGE_TYPE_INDEX);
+        bp_unpin_page(&se->bp, ot->id, pno, 1);
+        rel->secondary_root_page_no[i] = pno;
+        ot->secondary[i].root_page_no  = pno;
+    }
     return MYDB_OK;
+
+fail:
+    /* Close the table (its pages go with the file) and remove the file. */
+    close_table(se, ot);
+    disk_destroy(path);
+    return MYDB_ERR;
 }
 
 /*
@@ -619,8 +644,6 @@ int storage_add_index(StorageEngine *se, RelationDef *rel, int col_idx)
     }
     btree_cursor_close(&btree_cur);
 
-    rel->secondary_root_page_no[idx_slot] = ot->secondary[idx_slot].root_page_no;
-
     return MYDB_OK;
 }
 
@@ -694,7 +717,6 @@ int storage_insert(StorageEngine *se, RelationDef *rel,
     RID rid;
     int rc = btree_insert(&ot->clustered, &row->cols[pk], rec_buf, rec_len, &rid);
     if (rc != MYDB_OK) return rc;
-    rel->root_page_no = ot->clustered.root_page_no;
 
     /* 3. the index entries. A failure here (I/O, no free page) takes out
      * what was added: the entries before this index, then the row. There
@@ -719,7 +741,6 @@ int storage_insert(StorageEngine *se, RelationDef *rel,
             btree_delete(&ot->clustered, &row->cols[pk], NULL);
             return rc;
         }
-        rel->secondary_root_page_no[i] = ot->secondary[i].root_page_no;
     }
 
     se->last_written_dm = &ot->dm;
@@ -927,7 +948,6 @@ int storage_update(StorageEngine *se, RelationDef *rel,
     RID new_rid;
     int rc = btree_insert(&ot->clustered, new_pk, new_rec, new_rec_len, &new_rid);
     if (rc != MYDB_OK) return rc;
-    rel->root_page_no = ot->clustered.root_page_no;
 
     for (int i = 0; i < rel->num_secondary_indexes; i++) {
         if (!sec_changed[i] && !pk_changed) continue;
@@ -937,7 +957,6 @@ int storage_update(StorageEngine *se, RelationDef *rel,
         uint16_t slen = build_secondary_record(&new_row->cols[ci], new_pk, srec);
         rc = btree_insert(&ot->secondary[i], &new_row->cols[ci], srec, slen, NULL);
         if (rc != MYDB_OK) return rc;
-        rel->secondary_root_page_no[i] = ot->secondary[i].root_page_no;
     }
 
     se->last_written_dm = &ot->dm;

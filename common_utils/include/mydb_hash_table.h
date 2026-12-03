@@ -13,6 +13,10 @@
  * and the value is a frame. The value is a union so other owners can
  * store a pointer instead (added with its first user).
  *
+ * id 0 marks an empty slot, so a key's id must be 1 or more (add asserts
+ * it). Table ids and schema ids start at 1 (partition.c, cat_create).
+ * The value is then free: any frame number or any pointer, NULL included.
+ *
  * Open addressing with linear probing: an entry lives in the slot array
  * itself. If its slot is taken, it goes in the next free slot after
  * it (wrapping at the end). A lookup starts at the home slot and walks
@@ -37,13 +41,14 @@
  * once and only removed when present.
  */
 
-#define MYDB_HASH_TABLE_NONE      (-1)   /* empty slot / not found */
+#define MYDB_HASH_TABLE_NONE      (-1)   /* not found (find_frame) */
+#define MYDB_HASH_TABLE_EMPTY_ID  0      /* id of an empty slot; keys use ids >= 1 */
 #define MYDB_HASH_TABLE_MAX_BITS  30
 
-/* One slot. value.frame == MYDB_HASH_TABLE_NONE means the slot is empty. */
+/* One slot. id == MYDB_HASH_TABLE_EMPTY_ID means the slot is empty. */
 typedef struct {
     alignas(16) uint32_t number;   /* page_no for the buffer pool */
-    int32_t  id;                   /* table_id for the buffer pool */
+    int32_t  id;                   /* table_id for the buffer pool; 0 = empty slot */
     union {
         int32_t  frame;            /* buffer pool frame */
         void    *ptr;              /* for owners that store a pointer */
@@ -70,8 +75,8 @@ void mydb_hash_table_destroy(MydbHashTable *h);
 /* Return the frame stored for (id, number), or MYDB_HASH_TABLE_NONE. */
 int mydb_hash_table_find_frame(const MydbHashTable *h, int32_t id, uint32_t number);
 
-/* Record that (id, number) is in frame. The key must not be in the
- * table already. */
+/* Record that (id, number) is in frame. id must be 1 or more, and the
+ * key must not be in the table already. */
 void mydb_hash_table_add_frame(MydbHashTable *h, int32_t id, uint32_t number, int32_t frame);
 
 /* Forget (id, number). Does nothing if it is not in the table. */

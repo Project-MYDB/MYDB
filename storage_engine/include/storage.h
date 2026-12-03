@@ -125,12 +125,17 @@ void storage_set_context(StorageEngine *se,
 /* ------------------------------------------------------------------ */
 
 /*
- * Create a new relation file and allocate its B+ tree root page(s).
- * Fills in rel->root_page_no and rel->secondary_root_page_no[].
+ * Create a new relation file: page 0 (the file header) and one empty
+ * root page per B+ tree (clustered + each UNIQUE index). Sets
+ * rel->root_page_no and rel->secondary_root_page_no[]; a root never moves
+ * afterwards. The roots are made through the buffer pool and left dirty:
+ * the caller's commit writes them. rel->table_id must already be set (it
+ * is written into page 0).
  * Does NOT register in SchemaFile or update Catalog — that is the
  * caller's (partition_manager's) responsibility.
  *
- * Returns MYDB_ERR_FULL if the page allocation fails (disk full).
+ * Returns MYDB_ERR if the file cannot be created, its header written or
+ * a root allocated (the file is removed again then).
  */
 int storage_create_table(StorageEngine *se, RelationDef *rel);
 

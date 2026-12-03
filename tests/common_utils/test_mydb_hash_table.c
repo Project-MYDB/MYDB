@@ -32,7 +32,7 @@ static void colliding_pages(const MydbHashTable *h, int32_t table_id, uint32_t h
 static int slot_of(const MydbHashTable *h, int32_t table_id, uint32_t page_no)
 {
     for (int i = 0; i < (1 << h->bits); i++)
-        if (h->slots[i].value.frame != MYDB_HASH_TABLE_NONE &&
+        if (h->slots[i].id != MYDB_HASH_TABLE_EMPTY_ID &&
             h->slots[i].id == table_id && h->slots[i].number == page_no)
             return i;
     return -1;
@@ -113,7 +113,7 @@ static void test_collisions(void)
     mydb_hash_table_remove(&h, 1, p[1]);
     CHECK(mydb_hash_table_find_frame(&h, 1, p[1]) == MYDB_HASH_TABLE_NONE, "middle page removed");
     CHECK(mydb_hash_table_find_frame(&h, 1, p[2]) == 2, "page after the hole still found");
-    CHECK(slot_of(&h, 1, p[2]) == H + 1 && h.slots[H + 2].value.frame == MYDB_HASH_TABLE_NONE,
+    CHECK(slot_of(&h, 1, p[2]) == H + 1 && h.slots[H + 2].id == MYDB_HASH_TABLE_EMPTY_ID,
           "backward shift moved it into the hole, no gap left");
 
     /* Remove the first one: the rest shift back to the home slot */
@@ -183,16 +183,16 @@ static void test_random_against_reference(void)
     int count = 0, wrong = 0, max_count = 0;
     for (int step = 0; step < 300000; step++) {
         rng = rng * 6364136223846793005ull + 1442695040888963407ull;
-        int t = (int)((rng >> 33) % REF_TABLES);
+        int t = (int)((rng >> 33) % REF_TABLES);   /* ref row; the id is t + 1 */
         int p = (int)((rng >> 40) % REF_PAGES);
 
         if (ref[t][p] >= 0) {
-            mydb_hash_table_remove(&h, t, (uint32_t)p);
+            mydb_hash_table_remove(&h, t + 1, (uint32_t)p);
             ref[t][p] = -1;
             count--;
         } else if (count < BUFFER_POOL_SIZE) {
             int frame = step % BUFFER_POOL_SIZE;
-            mydb_hash_table_add_frame(&h, t, (uint32_t)p, frame);
+            mydb_hash_table_add_frame(&h, t + 1, (uint32_t)p, frame);
             ref[t][p] = frame;
             count++;
             if (count > max_count) max_count = count;
@@ -202,7 +202,7 @@ static void test_random_against_reference(void)
             for (int tt = 0; tt < REF_TABLES; tt++)
                 for (int pp = 0; pp < REF_PAGES; pp++) {
                     int want = ref[tt][pp] >= 0 ? ref[tt][pp] : MYDB_HASH_TABLE_NONE;
-                    if (mydb_hash_table_find_frame(&h, tt, (uint32_t)pp) != want) wrong++;
+                    if (mydb_hash_table_find_frame(&h, tt + 1, (uint32_t)pp) != want) wrong++;
                 }
         }
     }
@@ -228,7 +228,7 @@ static void test_init_destroy(void)
           h.bits == 4 && h.mask == 15, "bits 4: 16 slots, mask 15");
     int empty = 1;
     for (int i = 0; i < 16; i++)
-        if (h.slots[i].value.frame != MYDB_HASH_TABLE_NONE) empty = 0;
+        if (h.slots[i].id != MYDB_HASH_TABLE_EMPTY_ID) empty = 0;
     CHECK(empty, "every slot starts empty");
     CHECK(((uintptr_t)h.slots % 16) == 0, "slots are 16-byte aligned");
 
@@ -236,6 +236,37 @@ static void test_init_destroy(void)
     CHECK(h.slots == NULL && h.bits == 0, "destroy frees the slots");
     mydb_hash_table_destroy(&h);   /* second destroy is a no-op */
     CHECK(h.slots == NULL, "destroy twice is safe");
+}
+
+/* id 0 marks an empty slot: it is never stored, a lookup for it finds
+ * nothing, removing it does nothing. Any frame value works, 0 included. */
+static void test_id_zero_is_empty(void)
+{
+    printf("\n[test_id_zero_is_empty]\n");
+    MydbHashTable h;
+    mydb_hash_table_init(&h, 6);
+    CHECK(mydb_hash_table_find_frame(&h, 0, 0) == MYDB_HASH_TABLE_NONE &&
+          mydb_hash_table_find_frame(&h, 0, 5) == MYDB_HASH_TABLE_NONE,
+          "id 0 is never found in an empty table");
+
+    mydb_hash_table_add_frame(&h, 1, 0, 0);    /* frame 0 */
+    mydb_hash_table_add_frame(&h, 2, 7, 0);    /* frame 0 again, other key */
+    CHECK(mydb_hash_table_find_frame(&h, 1, 0) == 0 &&
+          mydb_hash_table_find_frame(&h, 2, 7) == 0, "frame 0 is a normal value");
+    CHECK(mydb_hash_table_find_frame(&h, 0, 0) == MYDB_HASH_TABLE_NONE,
+          "id 0 is still not found with entries present");
+
+    mydb_hash_table_remove(&h, 0, 0);          /* no-op */
+    CHECK(mydb_hash_table_find_frame(&h, 1, 0) == 0 &&
+          mydb_hash_table_find_frame(&h, 2, 7) == 0, "removing id 0 changes nothing");
+
+    mydb_hash_table_remove(&h, 1, 0);
+    int empty = 0;
+    for (int i = 0; i < 64; i++)
+        if (h.slots[i].id == MYDB_HASH_TABLE_EMPTY_ID) empty++;
+    CHECK(empty == 63 && mydb_hash_table_find_frame(&h, 2, 7) == 0,
+          "a removed slot is empty again (id 0)");
+    mydb_hash_table_destroy(&h);
 }
 
 /* A small table (the size another owner might pick): 64 slots, filled to
@@ -278,6 +309,7 @@ int main(void)
 
     test_init_destroy();
     test_small_table();
+    test_id_zero_is_empty();
     test_empty();
     test_add_find();
     test_spread();

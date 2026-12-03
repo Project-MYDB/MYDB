@@ -1,3 +1,4 @@
+#include <assert.h>
 #include <stdlib.h>
 
 #include "mydb_hash_table.h"
@@ -31,10 +32,9 @@ int mydb_hash_table_init(MydbHashTable *h, uint32_t bits)
     h->mask = (uint32_t)(n - 1);
 
     for (size_t i = 0; i < n; i++) {
-        h->slots[i].number      = 0;
-        h->slots[i].id          = 0;
-        h->slots[i].value.ptr   = NULL;   /* clears all 8 value bytes */
-        h->slots[i].value.frame = MYDB_HASH_TABLE_NONE;
+        h->slots[i].number    = 0;
+        h->slots[i].id        = MYDB_HASH_TABLE_EMPTY_ID;
+        h->slots[i].value.ptr = NULL;   /* clears all 8 value bytes */
     }
     return MYDB_OK;
 }
@@ -55,7 +55,7 @@ static int find_slot(const MydbHashTable *h, int32_t id, uint32_t number)
     uint32_t i = mydb_hash_table_home_slot(h, id, number);
     for (;;) {
         const MydbHashTableSlot *s = &h->slots[i];
-        if (s->value.frame == MYDB_HASH_TABLE_NONE) return MYDB_HASH_TABLE_NONE;
+        if (s->id == MYDB_HASH_TABLE_EMPTY_ID) return MYDB_HASH_TABLE_NONE;
         if (s->number == number && s->id == id) return (int)i;
         i = (i + 1) & h->mask;
     }
@@ -69,8 +69,9 @@ int mydb_hash_table_find_frame(const MydbHashTable *h, int32_t id, uint32_t numb
 
 void mydb_hash_table_add_frame(MydbHashTable *h, int32_t id, uint32_t number, int32_t frame)
 {
+    assert(id != MYDB_HASH_TABLE_EMPTY_ID);
     uint32_t i = mydb_hash_table_home_slot(h, id, number);
-    while (h->slots[i].value.frame != MYDB_HASH_TABLE_NONE)
+    while (h->slots[i].id != MYDB_HASH_TABLE_EMPTY_ID)
         i = (i + 1) & h->mask;
 
     h->slots[i].number      = number;
@@ -80,6 +81,7 @@ void mydb_hash_table_add_frame(MydbHashTable *h, int32_t id, uint32_t number, in
 
 void mydb_hash_table_remove(MydbHashTable *h, int32_t id, uint32_t number)
 {
+    if (id == MYDB_HASH_TABLE_EMPTY_ID) return;   /* never stored */
     int found = find_slot(h, id, number);
     if (found == MYDB_HASH_TABLE_NONE) return;
 
@@ -95,7 +97,7 @@ void mydb_hash_table_remove(MydbHashTable *h, int32_t id, uint32_t number)
     for (;;) {
         j = (j + 1) & h->mask;
         MydbHashTableSlot *s = &h->slots[j];
-        if (s->value.frame == MYDB_HASH_TABLE_NONE) break;
+        if (s->id == MYDB_HASH_TABLE_EMPTY_ID) break;
 
         uint32_t home = mydb_hash_table_home_slot(h, s->id, s->number);
         /* distance walked from home to j, and from the hole to j */
@@ -106,5 +108,7 @@ void mydb_hash_table_remove(MydbHashTable *h, int32_t id, uint32_t number)
             hole = j;
         }
     }
-    h->slots[hole].value.frame = MYDB_HASH_TABLE_NONE;
+    h->slots[hole].id        = MYDB_HASH_TABLE_EMPTY_ID;
+    h->slots[hole].number    = 0;
+    h->slots[hole].value.ptr = NULL;
 }

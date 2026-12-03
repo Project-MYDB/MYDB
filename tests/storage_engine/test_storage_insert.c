@@ -45,6 +45,7 @@ static RelationDef make_t(void)
     memset(&r, 0, sizeof(r));
     strncpy(r.relation_name, "t", MAX_TABLE_NAME - 1);
     strncpy(r.owner_schema, SCHEMA, sizeof(r.owner_schema) - 1);
+    r.table_id = 1;   /* ids start at 1; 0 marks an empty hash slot */
     r.num_columns = 4;
     const char *names[4] = { "id", "a", "b", "g" };
     for (int i = 0; i < 4; i++) {

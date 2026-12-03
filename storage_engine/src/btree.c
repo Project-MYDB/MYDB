@@ -845,29 +845,74 @@ int btree_insert(BTree *bt, const Value *key,
         right_pno = new_right_pno;
     }
 
-    /* --- Root split: create a new root internal page --- */
-    uint32_t new_root_pno;
-    uint8_t *new_root = bp_alloc_page(bt->bp, bt->dm, bt->table_id, &new_root_pno);
-    if (!new_root) return MYDB_ERR;
-    page_init(new_root, new_root_pno, PAGE_TYPE_INTERNAL);
+    /*
+     * --- Root split: the root page keeps its number ---
+     *
+     * The root has split into itself (left half) and right_pno. Instead
+     * of making a new page the root, the left half moves out to a new
+     * page and the root page becomes the parent of both halves (as InnoDB
+     * does, btr_root_raise_and_insert):
+     *
+     *   before:  root [left half]  →  right_pno [right half]
+     *   after:   root [→ new_left | sep_key → right_pno]
+     *
+     * So bt->root_page_no never changes after the tree is created, and
+     * nothing outside the tree (RelationDef.root_page_no) has to follow a
+     * root split. The rows in the left half get new page numbers; a RID
+     * is only a hint (deletes go by PK) and secondary entries hold the
+     * PK, so nothing points at them by page.
+     */
+    uint32_t root_pno = bt->root_page_no;
 
-    /* New root has old root as leftmost child, sep_key → right_pno as first record */
+    /* 1. Copy the root's contents (the left half) to a new page. */
+    uint32_t new_left_pno;
+    uint8_t *new_left = bp_alloc_page(bt->bp, bt->dm, bt->table_id, &new_left_pno);
+    if (!new_left) return MYDB_ERR;
+    uint8_t *root = bp_fetch_page(bt->bp, bt->dm, bt->table_id, root_pno);
+    if (!root) { bp_unpin_page(bt->bp, bt->table_id, new_left_pno, 0); return MYDB_ERR; }
+    memcpy(new_left, root, PAGE_SIZE);
+
+    PageHeader nl_hdr;
+    page_read_header(new_left, &nl_hdr);
+    nl_hdr.page_no = new_left_pno;
+    page_write_header(new_left, &nl_hdr);
+    int root_was_leaf = (nl_hdr.page_type != PAGE_TYPE_INTERNAL);
+    bp_unpin_page(bt->bp, bt->table_id, new_left_pno, 1);
+
+    /* 2. A leaf root: the right half's prev_page pointed at the root; it
+     *    now points at the new left page (whose next_page, copied, is
+     *    already right_pno). An internal page's prev_page is its leftmost
+     *    child, which is right as it is. */
+    if (root_was_leaf) {
+        uint8_t *right = bp_fetch_page(bt->bp, bt->dm, bt->table_id, right_pno);
+        if (!right) { bp_unpin_page(bt->bp, bt->table_id, root_pno, 0); return MYDB_ERR; }
+        PageHeader r_hdr;
+        page_read_header(right, &r_hdr);
+        r_hdr.prev_page = new_left_pno;
+        page_write_header(right, &r_hdr);
+        bp_unpin_page(bt->bp, bt->table_id, right_pno, 1);
+    }
+
+    /* 3. This insert's record may have landed in the left half. */
+    if (out_rid && out_rid->page_no == root_pno) out_rid->page_no = new_left_pno;
+
+    /* 4. The root page becomes the parent: leftmost child = the new left
+     *    page, one record sep_key → right_pno. */
+    page_init(root, root_pno, PAGE_TYPE_INTERNAL);
     PageHeader nr_hdr;
-    page_read_header(new_root, &nr_hdr);
-    nr_hdr.prev_page = bt->root_page_no; /* leftmost child */
-    page_write_header(new_root, &nr_hdr);
+    page_read_header(root, &nr_hdr);
+    nr_hdr.prev_page = new_left_pno; /* leftmost child */
+    page_write_header(root, &nr_hdr);
 
     uint8_t  int_rec[BTREE_MAX_KEY + 2 + 4];
     uint16_t int_rec_len = build_internal_record(sep_key, sep_klen, right_pno, int_rec);
-    page_insert_record(new_root, int_rec, int_rec_len, 0);
-    bp_unpin_page(bt->bp, bt->table_id, new_root_pno, 1);
+    page_insert_record(root, int_rec, int_rec_len, 0);
+    bp_unpin_page(bt->bp, bt->table_id, root_pno, 1);
 
-    bt->root_page_no = new_root_pno;
-
-    /* Root page lives in __schema.mydb (RelationDef.root_page_no) — the
-     * caller (pm_insert/pm_update) already snapshots-and-compares
-     * rel->root_page_no around this call and force-flushes the schema
-     * file when it changes. Nothing here reads FileHeader back. */
+    /* bt->root_page_no is unchanged: the root page lives in
+     * __schema.mydb (RelationDef.root_page_no), written once when the
+     * tree is created, and a root split no longer changes it. Nothing
+     * here reads FileHeader back. */
 
     return MYDB_OK;
 }
