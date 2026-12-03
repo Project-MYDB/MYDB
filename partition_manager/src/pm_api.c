@@ -468,15 +468,22 @@ int pm_create_schema(PartitionCtx *ctx, const char *name)
     /* Allocate the persistent schema_id from the partition's durable
      * counter before either file is touched — schema_create and
      * cat_add_schema each stamp this same value into their own record. */
+    /* CREATE DATABASE runs as a transaction, like every statement, so it
+     * ends at pm_commit (where the WAL commit record will go). The catalog
+     * calls below (cat_alloc_schema_id, cat_add_schema) still write
+     * themselves; making them dirty-only comes with catalog-as-tables. */
+    int auto_txn = autocommit_begin(ctx);
+
     uint32_t schema_id;
     int rc = cat_alloc_schema_id(cat, &schema_id);
-    if (rc != MYDB_OK) return rc;
+    if (rc != MYDB_OK) { autocommit_end(ctx, auto_txn, rc); return rc; }
 
     SchemaFile sf;
     rc = schema_create(path, cat->header.partition_id, schema_id,
                        name, &sf);
     if (rc != MYDB_OK) {
         rmdir(dir);   /* best-effort cleanup if dir was newly created */
+        autocommit_end(ctx, auto_txn, rc);
         return rc;
     }
     schema_close(&sf);
@@ -485,8 +492,10 @@ int pm_create_schema(PartitionCtx *ctx, const char *name)
     if (rc != MYDB_OK) {
         unlink(path);
         rmdir(dir);
+        autocommit_end(ctx, auto_txn, rc);
         return rc;
     }
+    autocommit_end(ctx, auto_txn, MYDB_OK);
     return MYDB_OK;
 }
 
@@ -506,6 +515,12 @@ int pm_drop_schema(PartitionCtx *ctx, const char *name)
     if (cat_find_schema(cat, name) == NULL)
         return MYDB_ERR_NOT_FOUND;
 
+    /* DROP DATABASE runs as a transaction, like every statement: the
+     * quota credit below is only marked dirty and pm_commit writes it. A
+     * ROLLBACK of a DROP DATABASE is not handled yet (the files are
+     * deleted at once); with the WAL it is. */
+    int auto_txn = autocommit_begin(ctx);
+
     /* If the schema is cached in Cache 2, evict it now so we don't leave a
      * stale SchemaFile handle pointing at files we're about to delete. */
     pctx_evict_schema(ctx, name);
@@ -514,15 +529,21 @@ int pm_drop_schema(PartitionCtx *ctx, const char *name)
     char schema_dir[512], schema_file_path[512];
     int n = snprintf(schema_dir, sizeof(schema_dir), "%s/%s",
                      ctx->partition_path, name);
-    if (n < 0 || (size_t)n >= sizeof(schema_dir)) return MYDB_ERR;
+    if (n < 0 || (size_t)n >= sizeof(schema_dir)) {
+        autocommit_end(ctx, auto_txn, MYDB_ERR);
+        return MYDB_ERR;
+    }
     n = snprintf(schema_file_path, sizeof(schema_file_path),
                  "%s/__schema.mydb", schema_dir);
-    if (n < 0 || (size_t)n >= sizeof(schema_file_path)) return MYDB_ERR;
+    if (n < 0 || (size_t)n >= sizeof(schema_file_path)) {
+        autocommit_end(ctx, auto_txn, MYDB_ERR);
+        return MYDB_ERR;
+    }
 
     /* Open the schema file to enumerate relation files. */
     SchemaFile sf;
     int rc = schema_open(schema_file_path, &sf);
-    if (rc != MYDB_OK) return rc;
+    if (rc != MYDB_OK) { autocommit_end(ctx, auto_txn, rc); return rc; }
 
     /* Compute bytes used so we can credit them back to the quota. */
     uint64_t freed_bytes = schema_compute_size_bytes(&sf);
@@ -552,16 +573,18 @@ int pm_drop_schema(PartitionCtx *ctx, const char *name)
     rmdir(schema_dir);
 
     /* Credit freed data pages back to the partition quota. Phase 4:
-     * cat_track_alloc no longer persists — mark PB[0] dirty and flush
-     * immediately (DDL has no autocommit wrapper to defer to). */
+     * cat_track_alloc no longer persists — mark PB[0] dirty. It used to
+     * be flushed right here (DDL had no autocommit wrapper to defer to);
+     * now the commit at the end writes it. */
     if (freed_bytes > 0) {
         cat_track_alloc(cat, -(int64_t)freed_bytes);
         pb_mark_catalog_dirty(ctx->schema_cache);
-        pb_flush_catalog_dirty(ctx->schema_cache);
     }
 
     /* Remove the schema slot from __catalog.mydb. */
-    return cat_remove_schema(cat, name);
+    rc = cat_remove_schema(cat, name);
+    autocommit_end(ctx, auto_txn, rc);
+    return rc;
 }
 
 /* ------------------------------------------------------------------ */
@@ -661,11 +684,17 @@ int pm_drop_table(PartitionCtx *ctx, RelationDef *rel)
     SchemaFile *sf = pctx_active_schema(ctx);
     if (!sf) return MYDB_ERR_PERM;
 
+    /* DROP TABLE runs as a transaction, like every statement: the catalog
+     * changes below are only marked dirty and pm_commit writes them. A
+     * ROLLBACK of a DROP TABLE is not handled yet (the file is deleted and
+     * the definition removed at once); with the WAL it is. */
+    int auto_txn = autocommit_begin(ctx);
+
     /* Reclaim the partition quota for the file's pages before deleting.
      * Also snapshot page_no now — schema_remove_relation clears this
      * directory entry, and the page_no is needed afterward to invalidate
      * any cached inner frame for it (see below). Phase 4: cat_track_alloc
-     * no longer persists — mark PB[0] dirty; flushed below alongside
+     * no longer persists — mark PB[0] dirty; the commit writes it with
      * num_relations, in one save. */
     Catalog *cat = pctx_catalog(ctx);
     RelationEntry *e = schema_find_relation_stat(sf, rel->relation_name);
@@ -677,10 +706,10 @@ int pm_drop_table(PartitionCtx *ctx, RelationDef *rel)
 
     int rc = storage_drop_table(&ctx->storage, sf->header.schema_name,
                                 rel->relation_name);
-    if (rc != MYDB_OK) return rc;
+    if (rc != MYDB_OK) { autocommit_end(ctx, auto_txn, rc); return rc; }
 
     rc = schema_remove_relation(sf, rel->relation_name);
-    if (rc != MYDB_OK) return rc;
+    if (rc != MYDB_OK) { autocommit_end(ctx, auto_txn, rc); return rc; }
 
     /* schema_remove_relation frees dropped_page_no for reuse by a future
      * unrelated CREATE TABLE. Without invalidating it here, a cached
@@ -693,14 +722,15 @@ int pm_drop_table(PartitionCtx *ctx, RelationDef *rel)
     }
 
     /* Keep the partition catalog's SchemaEntry.num_relations in sync.
-     * This DDL path has no autocommit wrapper, so flush immediately —
-     * one save covers both the quota reclaim above and num_relations here. */
+     * Marked dirty only; the commit writes it — one save covers both the
+     * quota reclaim above and num_relations here. */
     if (cat) {
         SchemaEntry *se = cat_find_schema(cat, pctx_active_schema_name(ctx));
         if (se && se->num_relations > 0) se->num_relations--;
-        pb_flush_catalog_dirty(ctx->schema_cache);
+        pb_mark_catalog_dirty(ctx->schema_cache);
     }
 
+    autocommit_end(ctx, auto_txn, MYDB_OK);
     return MYDB_OK;
 }
 
@@ -722,39 +752,46 @@ int pm_add_index(PartitionCtx *ctx, RelationDef *rel, int col_idx)
      * backfill takes is only known after it runs. */
     if (quota_headroom(ctx, 1) != MYDB_OK) { rc = MYDB_ERR_FULL; goto done; }
 
+    /* CREATE INDEX runs as a transaction, like every statement: the index
+     * pages (root + backfill) stay dirty in the buffer pool, the
+     * RelationDef, Page 0 and the catalog are only marked dirty, and
+     * pm_commit writes them all, data pages first. */
+    int auto_txn = autocommit_begin(ctx);
+
     uint32_t pages_before = storage_table_page_count(&ctx->storage, r);
 
     /* Allocate root page, wire up BTree handle, and backfill all existing
      * rows into the new secondary index.  storage_add_index mutates r
      * in-place (sets secondary_root_page_no, increments num_secondary_indexes). */
     rc = storage_add_index(&ctx->storage, r, col_idx);
-    if (rc != MYDB_OK) goto done;
+
+    /* r is changed in memory even when the backfill fails halfway, so it
+     * is marked dirty either way: on failure the rollback then reloads
+     * the old definition instead of keeping a half-added index. */
+    PBOuterSlot *outer = pctx_active_outer_slot(ctx);
+    if (outer) pb_mark_relation_dirty(outer, r);
+    if (rc != MYDB_OK) { autocommit_end(ctx, auto_txn, rc); goto done; }
 
     /* Charge the pages the root and the backfill really took, not a fixed
      * 1 page (review finding 4): bumps num_pages and used_bytes and marks
-     * Page 0 and the catalog dirty; both are flushed just below. */
+     * Page 0 and the catalog dirty; the commit below writes them. */
     reconcile_growth(ctx, r, pages_before);
 
-    /* Mark the updated RelationDef and Page 0 dirty, then flush
-     * immediately — this DDL path (unlike DML) has no autocommit
-     * wrapper to flush it later. Persisting before backfill (same
-     * ordering as before Phase 3) means a crash after a partial backfill
-     * still leaves the index visible and rebuildable. */
-    {
-        PBOuterSlot *outer = pctx_active_outer_slot(ctx);
-        if (outer) pb_mark_relation_dirty(outer, r);
-        if (outer) { pb_mark_page0_dirty(outer); pb_flush_slot_dirty(outer); }
-    }
+    /* The updated RelationDef (marked above) and Page 0 are dirty. They
+     * used to be flushed right here, because this DDL path had no
+     * autocommit wrapper — but the index pages were not, so the saved
+     * definition could point at a root that was still zeros on disk.
+     * Now the commit writes the index pages first, then these. */
+    if (outer) pb_mark_page0_dirty(outer);
+
     /* Phase 4: cat_track_alloc no longer persists — reconcile_growth above
-     * marked PB[0] dirty; flush it immediately, same "no autocommit
-     * wrapper" reasoning as the schema-side flush just above. */
+     * marked PB[0] dirty; the commit writes it, same as the schema side. */
     {
         Catalog *cat = pctx_catalog(ctx);
-        if (cat) {
-            pb_mark_catalog_dirty(ctx->schema_cache);
-            pb_flush_catalog_dirty(ctx->schema_cache);
-        }
+        if (cat) pb_mark_catalog_dirty(ctx->schema_cache);
     }
+
+    autocommit_end(ctx, auto_txn, MYDB_OK);
     rc = MYDB_OK;
 
 done:

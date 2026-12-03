@@ -30,6 +30,7 @@ extern "C" {
 #include "common.h"
 #include "partition.h"
 #include "schema_file.h"
+#include "page.h"
 }
 
 #define TEST_ROOT  "/tmp/mydb_test_quota"
@@ -124,6 +125,37 @@ static void saved_roots(const char *table, uint32_t *clustered, uint32_t *second
         if (def.num_secondary_indexes > 0) *secondary = def.secondary_root_page_no[0];
     }
     schema_close(&sf);
+}
+
+/* Page type of the newest index's root, read straight from the table's
+ * file on disk (not through the buffer pool): 0 means the page there is
+ * still zeros, i.e. it was never written. -1 if it cannot be read. */
+static int saved_index_root_type(const char *table)
+{
+    char path[1024];
+    SchemaFile sf;
+    uint32_t root = INVALID_PAGE;
+    snprintf(path, sizeof(path), "%s/%s/__schema.mydb", g_part, TEST_DB);
+    if (schema_open(path, &sf) != MYDB_OK) return -1;
+    RelationEntry *e = schema_find_relation_stat(&sf, table);
+    RelationDef def;
+    if (e && schema_load_relation_page(&sf, e->page_no, &def) == MYDB_OK &&
+        def.num_secondary_indexes > 0)
+        root = def.secondary_root_page_no[def.num_secondary_indexes - 1];
+    schema_close(&sf);
+    if (root == INVALID_PAGE) return -1;
+
+    snprintf(path, sizeof(path), "%s/%s/%s.mydb", g_part, TEST_DB, table);
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    static uint8_t page[PAGE_SIZE];
+    int ok = fseek(f, (long)root * PAGE_SIZE, SEEK_SET) == 0 &&
+             fread(page, 1, PAGE_SIZE, f) == PAGE_SIZE;
+    fclose(f);
+    if (!ok) return -1;
+    PageHeader h;
+    page_read_header(page, &h);
+    return h.page_type;
 }
 
 /* used_bytes and num_pages moved by exactly as much as the file did */
@@ -238,6 +270,9 @@ static void test_create_index(void)
     load_t(3000);
     Snap a = snap("t");
     CHECK(sql("CREATE INDEX ON t(v);") == MYDB_OK, "CREATE INDEX on v");
+    /* the commit wrote the index pages, not only the definition */
+    CHECK(saved_index_root_type("t") == PAGE_TYPE_INTERNAL,
+          "the index root is on disk (internal: the backfill split it)");
     Snap b = snap("t");
     CHECK(b.file_pages > a.file_pages + 1, "the backfill took more than one page");
     check_follows_file(a, b, "CREATE INDEX (same session)");
@@ -253,6 +288,8 @@ static void test_create_index(void)
     sql("CREATE TABLE e (id INT PRIMARY KEY, x INT);");
     a = snap("e");
     CHECK(sql("CREATE INDEX ON e(x);") == MYDB_OK, "CREATE INDEX on an empty table");
+    CHECK(saved_index_root_type("e") == PAGE_TYPE_INDEX,
+          "empty table: the index root is on disk (an empty index leaf)");
     b = snap("e");
     CHECK(b.file_pages == a.file_pages + 1, "empty table: one root page");
     check_follows_file(a, b, "CREATE INDEX, empty table");
