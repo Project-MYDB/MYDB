@@ -200,9 +200,10 @@ int storage_drop_table(StorageEngine *se, int table_id,
 /*
  * Allocate a secondary-index root page, initialise its B+ tree, and
  * backfill all existing clustered rows into it.
- * Fills in rel->secondary_root_page_no[rel->num_secondary_indexes - 1].
- * Caller must have already incremented rel->num_secondary_indexes and
- * set rel->secondary_col_idx[new_slot] before calling.
+ * Registers the index in rel itself (secondary_col_idx,
+ * secondary_root_page_no, num_secondary_indexes++), and only after the
+ * backfill succeeded: on any error, MYDB_ERR_DUPLICATE included, rel is
+ * left unchanged (review finding 8). The caller must not register it.
  * Does NOT flush/persist the updated RelationDef — caller does that.
  */
 int storage_add_index(StorageEngine *se, RelationDef *rel, int col_idx);

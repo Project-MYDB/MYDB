@@ -7,6 +7,10 @@
  * returned the wrong row or none. Now the entry holds the PK and a
  * lookup searches the clustered tree for it.
  *
+ * Also CREATE INDEX on a unique column whose rows already hold a
+ * duplicate value (review finding 8): it must fail and leave the
+ * RelationDef unchanged.
+ *
  * Table t (id INT PRIMARY KEY, code INT UNIQUE, val INT).
  */
 #include <stdio.h>
@@ -319,6 +323,57 @@ static void test_create_index_backfill(void)
     close_engine(se);
 }
 
+/*
+ * CREATE INDEX on code (marked UNIQUE, but with no index yet, as a later
+ * ALTER ... ADD UNIQUE would leave it) over rows where two of them share a
+ * code. Row 700 repeats row 300's code, so the backfill has already split
+ * pages when it meets the duplicate.
+ */
+static void test_create_unique_index_on_duplicates(void)
+{
+    printf("\n[test_create_unique_index_on_duplicates]\n");
+    RelationDef rel;
+    StorageEngine *se = open_engine(&rel, 0);
+    if (!se) { CHECK(0, "open engine"); return; }
+
+    const int N = 1000;
+    int loaded = 1;
+    for (int id = 1; id <= N; id++)
+        if (insert(se, &rel, id, id == 700 ? 300 + 5000 : id + 5000, 0) != MYDB_OK)
+            loaded = 0;
+    CHECK(loaded, "1000 rows, rows 300 and 700 share a code (no index checks it)");
+
+    RelationDef before = rel;
+    CHECK(storage_add_index(se, &rel, 1) == MYDB_ERR_DUPLICATE,
+          "create index on code -> MYDB_ERR_DUPLICATE");
+    CHECK(rel.num_secondary_indexes == 0 &&
+          memcmp(&rel, &before, sizeof(rel)) == 0,
+          "the RelationDef is unchanged");
+
+    /* the table works as before, with no index on code */
+    CHECK(insert(se, &rel, N + 1, N + 1 + 5000, 0) == MYDB_OK,
+          "an insert after the failed CREATE INDEX");
+    RID rid;
+    CHECK(rid_of(se, &rel, 700, &rid) && rid_of(se, &rel, N + 1, &rid),
+          "PK lookups find the old and the new row");
+
+    /* without the duplicate the same CREATE INDEX succeeds, and its tree
+     * is a new one: nothing from the failed backfill is in it */
+    CHECK(delete_id(se, &rel, 700) == MYDB_OK, "delete row 700");
+    CHECK(storage_add_index(se, &rel, 1) == MYDB_OK &&
+          rel.num_secondary_indexes == 1 && rel.secondary_col_idx[0] == 1,
+          "create index on code now succeeds and is registered");
+    int bad = 0;
+    for (int id = 1; id <= N + 1; id++) {
+        if (id == 700) continue;
+        if (!index_row_ok(se, &rel, id + 5000, id)) bad++;
+    }
+    CHECK(bad == 0, "every code is found through the new index");
+    CHECK(id_by_code(se, &rel, 300 + 5000) == 300, "code 5300 gives row 300 only");
+
+    close_engine(se);
+}
+
 /* rows whose val is `val`, read through the non-unique index on val */
 static int count_by_val(StorageEngine *se, RelationDef *rel, int val, int skip_id)
 {
@@ -380,6 +435,7 @@ int main(void)
     test_updates();
     test_index_scan();
     test_create_index_backfill();
+    test_create_unique_index_on_duplicates();
     test_non_unique_index();
 
     printf("\nResults: %d/%d passed\n", tests_passed, tests_run);

@@ -11,6 +11,10 @@
  * Table t (id INT PK, a INT UNIQUE, b INT UNIQUE, g INT indexed).
  * Index order: a, g, b, so a duplicate in b comes after two indexes
  * that would already have taken an entry.
+ *
+ * Also: the unused bytes of a VARCHAR column are written as zeros, not
+ * as leftover stack memory (review finding 9). Table v (id INT PK,
+ * name VARCHAR(150)).
  */
 #include <stdio.h>
 #include <string.h>
@@ -20,6 +24,7 @@
 #include <sys/stat.h>
 
 #include "storage.h"
+#include "page.h"
 
 #define PART_DIR    "/tmp/mydb_test_storage_insert"
 #define SCHEMA      "s"
@@ -236,6 +241,81 @@ static void test_many_failures(void)
     close_engine(se);
 }
 
+/* Fill a large part of the stack with 0xAA, so the buffers the next
+ * call puts there start with non-zero bytes. */
+static __attribute__((noinline)) void dirty_stack(void)
+{
+    volatile uint8_t junk[256 * 1024];
+    for (size_t i = 0; i < sizeof(junk); i++) junk[i] = 0xAA;
+}
+
+static void test_varchar_padding_is_zero(void)
+{
+    printf("\n[VARCHAR padding is zeros]\n");
+    (void)!system("rm -rf '" PART_DIR "'");
+    mkdir(PART_DIR, 0755);
+    mkdir(SCHEMA_DIR, 0755);
+    StorageEngine *se = aligned_alloc(alignof(StorageEngine), sizeof(StorageEngine));
+    if (!se) { CHECK(0, "engine"); return; }
+    storage_init(se);
+    storage_set_context(se, PART_DIR);
+
+    RelationDef rel;
+    memset(&rel, 0, sizeof(rel));
+    strncpy(rel.relation_name, "v", MAX_TABLE_NAME - 1);
+    strncpy(rel.owner_schema, SCHEMA, sizeof(rel.owner_schema) - 1);
+    rel.table_id = 2;
+    rel.num_columns = 2;
+    strncpy(rel.columns[0].name, "id", MAX_COLUMN_NAME - 1);
+    rel.columns[0].type           = TYPE_INT;
+    rel.columns[0].is_primary_key = 1;
+    rel.columns[0].is_not_null    = 1;
+    strncpy(rel.columns[1].name, "name", MAX_COLUMN_NAME - 1);
+    rel.columns[1].type    = TYPE_VARCHAR;
+    rel.columns[1].max_len = 150;
+    rel.pk_col_idx = 0;
+    CHECK(storage_create_table(se, &rel) == MYDB_OK, "create v");
+
+    Row row;
+    memset(&row, 0, sizeof(row));
+    row.num_cols = 2;
+    row.cols[0] = iv(1);
+    row.cols[1].type = TYPE_VARCHAR;
+    row.cols[1].v.varchar_val.len = 3;
+    memcpy(row.cols[1].v.varchar_val.data, "ali", 3);
+    RID rid;
+    dirty_stack();
+    CHECK(storage_insert(se, &rel, &row, 1, &rid) == MYDB_OK, "insert (1, 'ali')");
+
+    /* The raw record: [klen:2BE][key][vlen:2BE][value]; the value is
+     * DB_TRX_ID (6) + DB_ROLL_PTR (7) + null bitmap (4) + id (4), then
+     * name: [len:2][150 bytes]. */
+    Value k = iv(1);
+    Row *got = storage_get_by_pk(se, &rel, &k);
+    CHECK(got && got->cols[1].v.varchar_val.len == 3 &&
+          memcmp(got->cols[1].v.varchar_val.data, "ali", 3) == 0, "the row reads back");
+
+    int zeros = 0;
+    uint8_t *page = got ? bp_fetch_page(&se->bp, (int)rel.table_id, got->rid.page_no) : NULL;
+    if (page) {
+        uint16_t off, sz;
+        if (page_get_record(page, got->rid.slot_no, &off, &sz) == MYDB_OK) {
+            const uint8_t *rec  = page + off;
+            uint16_t       klen = (uint16_t)((rec[0] << 8) | rec[1]);
+            const uint8_t *name = rec + 2 + klen + 2 + 6 + 7 + 4 + 4;
+            zeros = (name + 2 + 150 == rec + sz);   /* name is the last column */
+            for (int i = 2 + 3; i < 2 + 150; i++)
+                if (name[i] != 0) zeros = 0;
+        }
+        bp_unpin_page(&se->bp, (int)rel.table_id, got->rid.page_no, 0);
+    }
+    CHECK(zeros, "the 147 bytes after 'ali' are all zeros");
+
+    storage_shutdown(se);
+    free(se);
+    (void)!system("rm -rf '" PART_DIR "'");
+}
+
 int main(void)
 {
     printf("=== test_storage_insert ===\n");
@@ -243,6 +323,7 @@ int main(void)
     test_duplicates_leave_nothing(5000);    /* several levels */
     test_nulls();
     test_many_failures();
+    test_varchar_padding_is_zero();
     printf("\n%d/%d tests passed\n", tests_passed, tests_run);
     return (tests_passed == tests_run) ? 0 : 1;
 }

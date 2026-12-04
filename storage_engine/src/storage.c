@@ -234,6 +234,9 @@ static void write_col(const Value *v, const ColumnDef *col, uint8_t *out)
             if (len > col->max_len) len = col->max_len;
             memcpy(out, &len, 2);
             memcpy(out + 2, v->v.varchar_val.data, len);
+            /* The column is 2 + max_len bytes wide; zero the rest, so no
+             * leftover memory goes to disk (review finding 9). */
+            memset(out + 2 + len, 0, col->max_len - len);
             break;
         }
         case TYPE_ENUM:   out[0] = v->v.enum_val;  break;
@@ -646,10 +649,15 @@ int storage_drop_table(StorageEngine *se, int table_id,
  * Allocate a secondary-index root page, initialise its B+ tree, and
  * backfill all existing clustered rows into it.
  *
+ * The index is built first and registered in rel only after the backfill
+ * succeeded, so a failed CREATE INDEX leaves rel unchanged (review
+ * finding 8). The tree is built in the open table's free secondary slot,
+ * which nothing reads while num_secondary_indexes does not count it.
+ *
  * Caller (partition_manager) must:
- *   - Pass the WRITABLE RelationDef* (from SchemaFile) — this function
- *     mutates rel->secondary_col_idx, rel->secondary_root_page_no, and
- *     rel->num_secondary_indexes in place.
+ *   - Pass the WRITABLE RelationDef* (from SchemaFile) — on success this
+ *     function sets rel->secondary_col_idx, rel->secondary_root_page_no,
+ *     and rel->num_secondary_indexes in place.
  *   - Call schema_flush_relation() after this returns to persist the
  *     updated RelationDef.
  *   - Call schema_bump_relation_pages() and cat_track_alloc() for quota.
@@ -683,11 +691,9 @@ int storage_add_index(StorageEngine *se, RelationDef *rel, int col_idx)
     page_init(sp, sec_pno, PAGE_TYPE_INDEX);
     bp_unpin_page(&se->bp, ot->id, sec_pno, 1);
 
-    /* Register the new index in the in-memory RelationDef */
+    /* The slot the new index will take; rel is not changed until the
+     * backfill succeeded (see the end). */
     int idx_slot = rel->num_secondary_indexes;
-    rel->secondary_col_idx[idx_slot]      = (uint8_t)col_idx;
-    rel->secondary_root_page_no[idx_slot] = sec_pno;
-    rel->num_secondary_indexes++;
 
     /* Wire up the BTree handle in the open-table slot */
     uint8_t is_sec = rel->columns[col_idx].is_unique ? 1 : 2;
@@ -696,8 +702,8 @@ int storage_add_index(StorageEngine *se, RelationDef *rel, int col_idx)
                rel->columns[rel->pk_col_idx].type, is_sec);
 
     /* Backfill: scan every existing row and insert into the new secondary
-     * B-tree.  We collect the full row from the clustered leaf and use the
-     * cursor's last_page_no / last_slot as the RID to store in the leaf. */
+     * B-tree.  We collect the full row from the clustered leaf and store
+     * the row's PK in the secondary record (T-033). */
     Cursor btree_cur;
     if (btree_cursor_open(&ot->clustered, &btree_cur) != MYDB_OK)
         return MYDB_ERR;
@@ -725,15 +731,22 @@ int storage_add_index(StorageEngine *se, RelationDef *rel, int col_idx)
         uint8_t  srec[SEC_REC_MAX];
         uint16_t slen = build_secondary_record(&row.cols[col_idx], &pk_val, srec);
 
+        /* Every error ends the backfill, a duplicate too: a unique index
+         * must not be built with rows left out of it. */
         rc = btree_insert(&ot->secondary[idx_slot],
                           &row.cols[col_idx], srec, slen, NULL);
-        if (rc != MYDB_OK && rc != MYDB_ERR_DUPLICATE) {
+        if (rc != MYDB_OK) {
             btree_cursor_close(&btree_cur);
             return rc;
         }
     }
     btree_cursor_close(&btree_cur);
 
+    /* The backfill succeeded: register the new index in the in-memory
+     * RelationDef. */
+    rel->secondary_col_idx[idx_slot]      = (uint8_t)col_idx;
+    rel->secondary_root_page_no[idx_slot] = sec_pno;
+    rel->num_secondary_indexes++;
     return MYDB_OK;
 }
 

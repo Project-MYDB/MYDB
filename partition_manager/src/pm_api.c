@@ -766,12 +766,12 @@ int pm_add_index(PartitionCtx *ctx, RelationDef *rel, int col_idx)
      * in-place (sets secondary_root_page_no, increments num_secondary_indexes). */
     rc = storage_add_index(&ctx->storage, r, col_idx);
 
-    /* r is changed in memory even when the backfill fails halfway, so it
-     * is marked dirty either way: on failure the rollback then reloads
-     * the old definition instead of keeping a half-added index. */
+    /* storage_add_index registers the index in r only after the backfill
+     * succeeded, so a failed CREATE INDEX leaves r unchanged and there is
+     * nothing to mark (review finding 8). */
+    if (rc != MYDB_OK) { autocommit_end(ctx, auto_txn, rc); goto done; }
     PBOuterSlot *outer = pctx_active_outer_slot(ctx);
     if (outer) pb_mark_relation_dirty(outer, r);
-    if (rc != MYDB_OK) { autocommit_end(ctx, auto_txn, rc); goto done; }
 
     /* Charge the pages the root and the backfill really took, not a fixed
      * 1 page (review finding 4): bumps num_pages and used_bytes and marks
