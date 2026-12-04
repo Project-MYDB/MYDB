@@ -35,6 +35,10 @@ static DiskManager       dm_a, dm_b;
 static BufferPool        bp;
 static TransactionManager tm;
 
+/* The pool finds a page's file by table_id here ((table_id, 0) ->
+ * DiskManager*, the storage engine's open-table cache in the engine). */
+static MydbHashTable files;
+
 static void setup_one(void)
 {
     unlink(TEST_FILE_A);
@@ -42,7 +46,9 @@ static void setup_one(void)
     /* pre-allocate page 1 so tests can fetch it */
     uint32_t pno; disk_alloc_page(&dm_a, &pno);
 
-    bp_init(&bp);
+    mydb_hash_table_init(&files, 6);
+    mydb_hash_table_add_ptr(&files, TABLE_A, 0, &dm_a);
+    bp_init(&bp, &files);
     trx_init(&tm, &bp);
     trx_register_table(&tm, TABLE_A, &dm_a);
 }
@@ -57,7 +63,10 @@ static void setup_two(void)
     disk_alloc_page(&dm_a, &pno);
     disk_alloc_page(&dm_b, &pno);
 
-    bp_init(&bp);
+    mydb_hash_table_init(&files, 6);
+    mydb_hash_table_add_ptr(&files, TABLE_A, 0, &dm_a);
+    mydb_hash_table_add_ptr(&files, TABLE_B, 0, &dm_b);
+    bp_init(&bp, &files);
     trx_init(&tm, &bp);
     trx_register_table(&tm, TABLE_A, &dm_a);
     trx_register_table(&tm, TABLE_B, &dm_b);
@@ -66,6 +75,7 @@ static void setup_two(void)
 static void teardown(void)
 {
     bp_destroy(&bp);
+    mydb_hash_table_destroy(&files);
     disk_close(&dm_a);
     disk_close(&dm_b);
     unlink(TEST_FILE_A);
@@ -80,7 +90,8 @@ static void test_init(void)
 
     static BufferPool  local_bp;
     TransactionManager local_tm;
-    bp_init(&local_bp);
+    mydb_hash_table_init(&files, 6);
+    bp_init(&local_bp, &files);
     trx_init(&local_tm, &local_bp);
 
     CHECK(local_tm.active   == 0,      "not active after init");
@@ -90,6 +101,7 @@ static void test_init(void)
     CHECK(trx_is_active(&local_tm) == 0, "trx_is_active returns 0");
     CHECK(trx_current_id(&local_tm) == 0, "current_id returns 0");
     bp_destroy(&local_bp);
+    mydb_hash_table_destroy(&files);
 }
 
 static void test_begin_commit(void)
@@ -229,7 +241,7 @@ static void test_commit_flushes_to_disk(void)
     trx_begin(&tm);
 
     /* write a marker into page 1 through the buffer pool */
-    uint8_t *page = bp_fetch_page(&bp, &dm_a, TABLE_A, 1);
+    uint8_t *page = bp_fetch_page(&bp, TABLE_A, 1);
     memcpy(page + MARK_OFF, "COMMITTED", 9);
     bp_unpin_page(&bp, TABLE_A, 1, /*dirty=*/1);
 
@@ -265,7 +277,7 @@ static void test_rollback_discards_dirty(void)
     trx_begin(&tm);
 
     /* overwrite through the buffer pool (in-memory only so far) */
-    uint8_t *page = bp_fetch_page(&bp, &dm_a, TABLE_A, 1);
+    uint8_t *page = bp_fetch_page(&bp, TABLE_A, 1);
     memcpy(page + MARK_OFF, "MODIFIED", 8);
     bp_unpin_page(&bp, TABLE_A, 1, /*dirty=*/1);
 
@@ -278,7 +290,7 @@ static void test_rollback_discards_dirty(void)
 
     /* fetching the page again from buffer pool should reload "ORIGINAL" */
     trx_begin(&tm);
-    page = bp_fetch_page(&bp, &dm_a, TABLE_A, 1);
+    page = bp_fetch_page(&bp, TABLE_A, 1);
     CHECK(memcmp(page + MARK_OFF, "ORIGINAL", 8) == 0,
           "buffer pool reloads original after rollback");
     bp_unpin_page(&bp, TABLE_A, 1, 0);
@@ -295,8 +307,8 @@ static void test_commit_multiple_tables(void)
 
     trx_begin(&tm);
 
-    uint8_t *pa = bp_fetch_page(&bp, &dm_a, TABLE_A, 1);
-    uint8_t *pb = bp_fetch_page(&bp, &dm_b, TABLE_B, 1);
+    uint8_t *pa = bp_fetch_page(&bp, TABLE_A, 1);
+    uint8_t *pb = bp_fetch_page(&bp, TABLE_B, 1);
     memcpy(pa + MARK_OFF, "TABLE_A", 7);
     memcpy(pb + MARK_OFF, "TABLE_B", 7);
     bp_unpin_page(&bp, TABLE_A, 1, 1);
@@ -334,8 +346,8 @@ static void test_rollback_multiple_tables(void)
 
     trx_begin(&tm);
 
-    uint8_t *pa = bp_fetch_page(&bp, &dm_a, TABLE_A, 1);
-    uint8_t *pb = bp_fetch_page(&bp, &dm_b, TABLE_B, 1);
+    uint8_t *pa = bp_fetch_page(&bp, TABLE_A, 1);
+    uint8_t *pb = bp_fetch_page(&bp, TABLE_B, 1);
     memcpy(pa + MARK_OFF, "MOD_A", 5);
     memcpy(pb + MARK_OFF, "MOD_B", 5);
     bp_unpin_page(&bp, TABLE_A, 1, 1);
@@ -362,14 +374,14 @@ static void test_sequential_transactions(void)
 
     /* txn 1: write and commit */
     trx_begin(&tm);
-    uint8_t *p = bp_fetch_page(&bp, &dm_a, TABLE_A, 1);
+    uint8_t *p = bp_fetch_page(&bp, TABLE_A, 1);
     memcpy(p + MARK_OFF, "TXN1", 4);
     bp_unpin_page(&bp, TABLE_A, 1, 1);
     trx_commit(&tm);
 
     /* txn 2: write and commit */
     trx_begin(&tm);
-    p = bp_fetch_page(&bp, &dm_a, TABLE_A, 1);
+    p = bp_fetch_page(&bp, TABLE_A, 1);
     memcpy(p + MARK_OFF, "TXN2", 4);
     bp_unpin_page(&bp, TABLE_A, 1, 1);
     trx_commit(&tm);

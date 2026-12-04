@@ -34,6 +34,30 @@ static int find_frame(BufferPool *bp, int table_id, uint32_t page_no)
 }
 
 /*
+ * The file of table_id, from the owner's `files` table; NULL if the
+ * table has none (a caller bug: a table is in `files` while it has
+ * pages in the pool).
+ */
+static DiskManager *file_of(const BufferPool *bp, int table_id)
+{
+    return (DiskManager *)mydb_hash_table_find_ptr(bp->files, table_id, 0);
+}
+
+/*
+ * Write frame fi to its table's file, with a fresh checksum. Does not
+ * touch is_dirty: the caller clears it on success and leaves it set on
+ * failure, so a later flush can retry the page.
+ */
+static int write_frame(BufferPool *bp, int fi)
+{
+    const BPFrameKey *k = &bp->keys[fi];
+    DiskManager *dm = file_of(bp, k->table_id);
+    if (!dm) return MYDB_ERR;
+    page_set_checksum(bp->pages[fi]);
+    return disk_write_page(dm, k->page_no, bp->pages[fi]);
+}
+
+/*
  * Clear frame fi: clear its key (is_valid = 0) and remove its entry from
  * the hash table, so no lookup finds the old page in it. The page bytes
  * are not touched; a later load overwrites them. The frame keeps its
@@ -45,7 +69,6 @@ static void bp_clear_frame(BufferPool *bp, int fi)
     if (!k->is_valid) return;
     mydb_hash_table_remove(&bp->page_hash, k->table_id, k->page_no);
     memset(k, 0, sizeof(BPFrameKey));
-    bp->dm[fi] = NULL;
     bp->num_valid--;
 }
 
@@ -53,16 +76,17 @@ static void bp_clear_frame(BufferPool *bp, int fi)
 /*  Public API                                                        */
 /* ------------------------------------------------------------------ */
 
-int bp_init(BufferPool *bp)
+int bp_init(BufferPool *bp, const MydbHashTable *files)
 {
+    if (!files) return MYDB_ERR;
+    bp->files = files;
     /*
-     * Zero the keys and DM pointers, but not the page bytes (T-015).
+     * Zero the keys, but not the page bytes (T-015).
      * Zeroing pages[] would touch the whole pool (64 MB) at start-up, so
      * even an idle partition would use its full pool in RAM. A frame is
      * only read after a load fills it, so its bytes need no clearing.
      */
     memset(bp->keys, 0, sizeof(bp->keys));
-    memset(bp->dm,   0, sizeof(bp->dm));
     bp->num_valid = 0;
     /* no frame is valid, so no entries */
     if (mydb_hash_table_init(&bp->page_hash, BP_HASH_BITS) != MYDB_OK)
@@ -91,8 +115,7 @@ void bp_destroy(BufferPool *bp)
     mydb_hash_table_destroy(&bp->page_hash);
 }
 
-uint8_t *bp_fetch_page(BufferPool *bp, DiskManager *dm,
-                       int table_id, uint32_t page_no)
+uint8_t *bp_fetch_page(BufferPool *bp, int table_id, uint32_t page_no)
 {
     /* Refuse to cache page 0 — callers must use disk_read_header directly */
     if (page_no == 0) return NULL;
@@ -105,7 +128,12 @@ uint8_t *bp_fetch_page(BufferPool *bp, DiskManager *dm,
         return bp->pages[fi];
     }
 
-    /* Cache miss — find a victim frame */
+    /* Cache miss — the page is read from its table's file. Looked up
+     * before a victim is chosen, so a missing file evicts nothing. */
+    DiskManager *dm = file_of(bp, table_id);
+    if (!dm) return NULL;
+
+    /* find a victim frame */
     int victim = lru_find_victim(bp);
     if (victim < 0) return NULL; /* all frames pinned */
 
@@ -113,13 +141,12 @@ uint8_t *bp_fetch_page(BufferPool *bp, DiskManager *dm,
 
     /*
      * Flush the victim's page to disk if it was modified.
-     * Use the victim's own DiskManager — the caller's `dm` belongs to
-     * a possibly-different table, and using it would write the victim's
-     * bytes into the wrong file.
+     * Use the victim's own file, found by the victim's table_id — `dm`
+     * above belongs to a possibly-different table, and using it would
+     * write the victim's bytes into the wrong file.
      */
     if (k->is_valid && k->is_dirty) {
-        page_set_checksum(bp->pages[victim]);
-        if (disk_write_page(bp->dm[victim], k->page_no, bp->pages[victim]) != MYDB_OK)
+        if (write_frame(bp, victim) != MYDB_OK)
             return NULL;
     }
 
@@ -151,7 +178,6 @@ uint8_t *bp_fetch_page(BufferPool *bp, DiskManager *dm,
     k->pin_count = 1;
     k->is_dirty  = 0;
     k->is_valid  = 1;
-    bp->dm[victim] = dm;
     mydb_hash_table_add_frame(&bp->page_hash, table_id, page_no, victim);
 
     /* the frame was emptied above, so this counts it once */
@@ -179,8 +205,7 @@ int bp_flush_page(BufferPool *bp, int table_id, uint32_t page_no)
 
     BPFrameKey *k = &bp->keys[fi];
     if (k->is_dirty) {
-        page_set_checksum(bp->pages[fi]);
-        if (disk_write_page(bp->dm[fi], k->page_no, bp->pages[fi]) != MYDB_OK)
+        if (write_frame(bp, fi) != MYDB_OK)
             return MYDB_ERR;
         k->is_dirty = 0;
     }
@@ -202,8 +227,7 @@ int bp_flush_table(BufferPool *bp, int table_id)
         if (k->table_id != table_id) continue;
         if (!k->is_dirty) continue;
 
-        page_set_checksum(bp->pages[i]);
-        if (disk_write_page(bp->dm[i], k->page_no, bp->pages[i]) != MYDB_OK) {
+        if (write_frame(bp, i) != MYDB_OK) {
             rc = MYDB_ERR;
             /* leave is_dirty = 1 so a later flush can retry this page */
             continue;
@@ -220,8 +244,7 @@ int bp_flush_dirty_all(BufferPool *bp)
         BPFrameKey *k = &bp->keys[i];
         if (!k->is_valid || !k->is_dirty) continue;
 
-        page_set_checksum(bp->pages[i]);
-        if (disk_write_page(bp->dm[i], k->page_no, bp->pages[i]) != MYDB_OK) {
+        if (write_frame(bp, i) != MYDB_OK) {
             rc = MYDB_ERR;
             continue;
         }
@@ -230,15 +253,17 @@ int bp_flush_dirty_all(BufferPool *bp)
     return rc;
 }
 
-uint8_t *bp_alloc_page(BufferPool *bp, DiskManager *dm,
-                       int table_id, uint32_t *page_no)
+uint8_t *bp_alloc_page(BufferPool *bp, int table_id, uint32_t *page_no)
 {
+    DiskManager *dm = file_of(bp, table_id);
+    if (!dm) return NULL;
+
     /* Allocate a new page on disk (disk_alloc_page writes a zeroed page) */
     uint32_t new_pno;
     if (disk_alloc_page(dm, &new_pno) != MYDB_OK) return NULL;
 
     /* Now load it into a frame through the normal fetch path */
-    uint8_t *data = bp_fetch_page(bp, dm, table_id, new_pno);
+    uint8_t *data = bp_fetch_page(bp, table_id, new_pno);
     if (!data) return NULL;
 
     *page_no = new_pno;
@@ -253,8 +278,9 @@ int bp_evict_table(BufferPool *bp, int table_id)
         if (bp->keys[i].pin_count > 0) return MYDB_ERR; /* still in use */
 
         /* Evict: just invalidate — caller must flush first.
-         * Only the key, DM pointer and hash entry are cleared; the page
-         * bytes stay until a later load overwrites them. */
+         * Only the key and hash entry are cleared (there is no DM
+         * pointer per frame any more); the page bytes stay until a later
+         * load overwrites them. */
         bp_clear_frame(bp, i);
     }
     return MYDB_OK;

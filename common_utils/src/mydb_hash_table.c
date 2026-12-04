@@ -67,16 +67,41 @@ int mydb_hash_table_find_frame(const MydbHashTable *h, int32_t id, uint32_t numb
     return (i == MYDB_HASH_TABLE_NONE) ? MYDB_HASH_TABLE_NONE : h->slots[i].value.frame;
 }
 
-void mydb_hash_table_add_frame(MydbHashTable *h, int32_t id, uint32_t number, int32_t frame)
+/* The first empty slot from (id, number)'s home slot on: where a new
+ * key goes. The table is at most half full, so there is one. */
+static uint32_t free_slot(const MydbHashTable *h, int32_t id, uint32_t number)
 {
-    assert(id != MYDB_HASH_TABLE_EMPTY_ID);
     uint32_t i = mydb_hash_table_home_slot(h, id, number);
     while (h->slots[i].id != MYDB_HASH_TABLE_EMPTY_ID)
         i = (i + 1) & h->mask;
+    return i;
+}
+
+void mydb_hash_table_add_frame(MydbHashTable *h, int32_t id, uint32_t number, int32_t frame)
+{
+    assert(id != MYDB_HASH_TABLE_EMPTY_ID);
+    uint32_t i = free_slot(h, id, number);
 
     h->slots[i].number      = number;
     h->slots[i].id          = id;
     h->slots[i].value.frame = frame;
+}
+
+void *mydb_hash_table_find_ptr(const MydbHashTable *h, int32_t id, uint32_t number)
+{
+    int i = find_slot(h, id, number);
+    return (i == MYDB_HASH_TABLE_NONE) ? NULL : h->slots[i].value.ptr;
+}
+
+void mydb_hash_table_add_ptr(MydbHashTable *h, int32_t id, uint32_t number, void *ptr)
+{
+    assert(id != MYDB_HASH_TABLE_EMPTY_ID);
+    assert(ptr != NULL);
+    uint32_t i = free_slot(h, id, number);
+
+    h->slots[i].number    = number;
+    h->slots[i].id        = id;
+    h->slots[i].value.ptr = ptr;
 }
 
 void mydb_hash_table_remove(MydbHashTable *h, int32_t id, uint32_t number)

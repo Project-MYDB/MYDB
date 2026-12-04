@@ -556,7 +556,8 @@ int pm_drop_schema(PartitionCtx *ctx, const char *name)
         if (!sf.relations[i].is_valid) continue;
 
         /* Close the table handle if open (storage_drop_table closes + unlinks). */
-        storage_drop_table(&ctx->storage, name, sf.relations[i].relation_name);
+        storage_drop_table(&ctx->storage, (int)sf.relations[i].table_id,
+                           name, sf.relations[i].relation_name);
     }
 
     schema_close(&sf);
@@ -704,8 +705,8 @@ int pm_drop_table(PartitionCtx *ctx, RelationDef *rel)
     }
     uint8_t dropped_page_no = e ? e->page_no : 0;
 
-    int rc = storage_drop_table(&ctx->storage, sf->header.schema_name,
-                                rel->relation_name);
+    int rc = storage_drop_table(&ctx->storage, (int)rel->table_id,
+                                sf->header.schema_name, rel->relation_name);
     if (rc != MYDB_OK) { autocommit_end(ctx, auto_txn, rc); return rc; }
 
     rc = schema_remove_relation(sf, rel->relation_name);

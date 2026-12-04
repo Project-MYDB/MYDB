@@ -69,19 +69,38 @@ static int build_path(StorageEngine *se, char *out, size_t outlen,
     return (n < 0 || (size_t)n >= outlen) ? MYDB_ERR : MYDB_OK;
 }
 
-/* Find an already-open table by (schema_name, relation name); NULL if not
- * open.  Both must match — two schemas may hold same-named tables. */
-static OpenTable *find_open(StorageEngine *se,
-                            const char *schema_name, const char *name)
+/* Find an already-open table by table_id; NULL if not open. It used to
+ * be found by (schema_name, relation name), both had to match since two
+ * schemas may hold same-named tables; a table_id is unique across the
+ * partition's schemas, so it alone is enough. */
+static OpenTable *find_open(StorageEngine *se, int table_id)
 {
-    if (!schema_name) return NULL;
     for (int i = 0; i < MAX_TABLES; i++) {
-        if (se->open_tables[i].is_open &&
-            strcmp(se->open_tables[i].name, name) == 0 &&
-            strcmp(se->open_tables[i].schema_name, schema_name) == 0)
-            return &se->open_tables[i];
+        if (se->open.entries[i].is_open &&
+            se->open.entries[i].id == table_id)
+            return &se->open.entries[i];
     }
     return NULL;
+}
+
+/* The table's file (its DiskManager) from the files hash; NULL if the
+ * table has none yet. */
+static DiskManager *table_file(StorageEngine *se, int table_id)
+{
+    return (DiskManager *)mydb_hash_table_find_ptr(&se->open.files, table_id, 0);
+}
+
+/* Close the table's file and forget it: remove it from the files hash,
+ * then close and free the DiskManager. The table must have no frames in
+ * the buffer pool any more (the caller evicts them first). */
+static void forget_file(StorageEngine *se, int table_id)
+{
+    DiskManager *dm = table_file(se, table_id);
+    if (!dm) return;
+    mydb_hash_table_remove(&se->open.files, table_id, 0);
+    disk_close(dm);
+    free(dm);
+    se->open.num_files--;
 }
 
 /* Open a relation lazily: load DiskManager + BTree handles.
@@ -89,40 +108,69 @@ static OpenTable *find_open(StorageEngine *se,
  * v3: rel is passed directly from the caller (partition_manager has
  * already resolved it from the active SchemaFile).  No TransactionManager
  * registration here — transaction lifecycle is partition_manager's
- * responsibility. */
+ * responsibility.
+ *
+ * The DiskManager goes into the files hash (if it is not there already),
+ * not into the entry: the entry holds only the trees. */
+static int close_table(StorageEngine *se, OpenTable *ot);
+
 static OpenTable *open_table(StorageEngine *se, const RelationDef *rel)
 {
-    OpenTable *ot = find_open(se, rel->owner_schema, rel->relation_name);
-    if (ot) return ot;
+    OpenTable *ot = find_open(se, (int)rel->table_id);
+    if (ot) {
+        mydb_lru_list_move_to_front(&se->open.lru, (int)(ot - se->open.entries));
+        return ot;
+    }
 
     int slot = -1;
     for (int i = 0; i < MAX_TABLES; i++) {
-        if (!se->open_tables[i].is_open) { slot = i; break; }
+        if (!se->open.entries[i].is_open) { slot = i; break; }
     }
-    if (slot < 0) return NULL;
 
-    ot = &se->open_tables[slot];
+    /* No free entry: close the least recently used table that has no
+     * open cursor. Its pages stay in the buffer pool. If every table has
+     * a cursor open, nothing can be closed. */
+    if (slot < 0) {
+        for (int i = se->open.lru.tail; i != MYDB_LRU_LIST_NONE;
+             i = se->open.lru.prev[i]) {
+            if (se->open.entries[i].n_cursors == 0) { slot = i; break; }
+        }
+        if (slot < 0) return NULL;
+        close_table(se, &se->open.entries[slot]);
+    }
+
+    /* The file: open it and add it to the files hash, unless it is there
+     * already. The hash must stay at most half full, so past
+     * OPEN_TABLE_MAX_FILES files no other table can be opened (freeing
+     * the files of closed tables comes later). */
+    if (!table_file(se, (int)rel->table_id)) {
+        if (se->open.num_files >= OPEN_TABLE_MAX_FILES) return NULL;
+
+        char path[512];
+        if (build_path(se, path, sizeof(path),
+                       rel->owner_schema, rel->relation_name) != MYDB_OK)
+            return NULL;
+
+        DiskManager *dm = malloc(sizeof(DiskManager));
+        if (!dm) return NULL;
+        if (disk_open(dm, path) != MYDB_OK) { free(dm); return NULL; }
+        mydb_hash_table_add_ptr(&se->open.files, (int)rel->table_id, 0, dm);
+        se->open.num_files++;
+    }
+
+    ot = &se->open.entries[slot];
     memset(ot, 0, sizeof(OpenTable));
 
-    char path[512];
-    if (build_path(se, path, sizeof(path),
-                   rel->owner_schema, rel->relation_name) != MYDB_OK)
-        return NULL;
-
-    if (disk_open(&ot->dm, path) != MYDB_OK) return NULL;
-
-    strncpy(ot->name, rel->relation_name, MAX_TABLE_NAME - 1);
-    strncpy(ot->schema_name, rel->owner_schema, sizeof(ot->schema_name) - 1);
     /* Persistent identity, stamped once at CREATE TABLE (storage_create_table)
      * and carried in rel->table_id ever since — NOT minted here. Using the
      * schema-supplied value (rather than a fresh se->next_table_id++) keeps
      * the id stable across close/reopen within a run, which a runtime
      * counter reset on every open could not guarantee. */
-    ot->id = rel->table_id;
+    ot->id = (int)rel->table_id;
 
     /* clustered B+ tree */
     DataType pk_type = rel->columns[rel->pk_col_idx].type;
-    btree_init(&ot->clustered, &se->bp, &ot->dm, ot->id,
+    btree_init(&ot->clustered, &se->bp, ot->id,
                rel->root_page_no, pk_type, pk_type, 0);
 
     /* secondary B+ trees — unique cols use is_secondary=1 (rejects duplicates),
@@ -130,24 +178,27 @@ static OpenTable *open_table(StorageEngine *se, const RelationDef *rel)
     for (int i = 0; i < rel->num_secondary_indexes; i++) {
         int     ci     = rel->secondary_col_idx[i];
         uint8_t is_sec = rel->columns[ci].is_unique ? 1 : 2;
-        btree_init(&ot->secondary[i], &se->bp, &ot->dm, ot->id,
+        btree_init(&ot->secondary[i], &se->bp, ot->id,
                    rel->secondary_root_page_no[i],
                    rel->columns[ci].type, pk_type, is_sec);
     }
 
     ot->is_open = 1;
-    se->num_open++;
+    se->open.num_open++;
+    mydb_lru_list_push_front(&se->open.lru, slot);
     return ot;
 }
 
+/* Close an open table: free the entry. Its pages stay in the buffer pool
+ * and its file stays open in the files hash, so the pool can still write
+ * them (review finding 6: nothing is flushed or dropped here). DROP TABLE
+ * evicts the pages and forget_file closes the file. */
 static int close_table(StorageEngine *se, OpenTable *ot)
 {
     if (!ot || !ot->is_open) return MYDB_OK;
-    bp_flush_table(&se->bp, ot->id);
-    bp_evict_table(&se->bp, ot->id);
-    disk_close(&ot->dm);
+    mydb_lru_list_remove(&se->open.lru, (int)(ot - se->open.entries));
     ot->is_open = 0;
-    se->num_open--;
+    se->open.num_open--;
     return MYDB_OK;
 }
 
@@ -363,12 +414,24 @@ int storage_init(StorageEngine *se)
      * list and page hash.
      */
     memset(se->partition_path, 0, sizeof(se->partition_path));
-    memset(se->open_tables,    0, sizeof(se->open_tables));
-    se->num_open        = 0;
+    memset(se->open.entries,   0, sizeof(se->open.entries));
+    se->open.num_open   = 0;
+    se->open.num_files  = 0;
     se->initialized     = 0;
-    se->last_written_dm = NULL;
 
-    if (bp_init(&se->bp) != MYDB_OK) return MYDB_ERR;
+    if (mydb_lru_list_init(&se->open.lru, MAX_TABLES) != MYDB_OK)
+        return MYDB_ERR;
+
+    /* The files hash first: the pool finds every table's file in it. */
+    if (mydb_hash_table_init(&se->open.files, OPEN_TABLE_FILES_BITS) != MYDB_OK) {
+        mydb_lru_list_destroy(&se->open.lru);
+        return MYDB_ERR;
+    }
+    if (bp_init(&se->bp, &se->open.files) != MYDB_OK) {
+        mydb_hash_table_destroy(&se->open.files);
+        mydb_lru_list_destroy(&se->open.lru);
+        return MYDB_ERR;
+    }
 
     se->initialized = 1;
     return MYDB_OK;
@@ -378,18 +441,37 @@ int storage_shutdown(StorageEngine *se)
 {
     if (!se || !se->initialized) return MYDB_OK;
 
+    /* Write every dirty page, of open and closed tables alike. On an
+     * error the rest is still freed and the error returned (review
+     * finding 6): the caller is closing the partition. */
+    int rc = bp_flush_dirty_all(&se->bp);
+
     for (int i = 0; i < MAX_TABLES; i++) {
-        if (se->open_tables[i].is_open)
-            close_table(se, &se->open_tables[i]);
+        if (se->open.entries[i].is_open)
+            close_table(se, &se->open.entries[i]);
     }
+    mydb_lru_list_destroy(&se->open.lru);
 
     /* Every table is flushed and closed; free the LRU list and page hash.
      * The engine must not be used after this. storage_flush_all_dirty
      * (which pctx_close reaches through pb_flush_all after this) sees
      * initialized == 0 and does nothing. */
     bp_destroy(&se->bp);
+
+    /* Then close and free every file. The pool has no frames left, so
+     * nothing needs a file any more; the slots are walked directly since
+     * the whole hash is destroyed right after. */
+    MydbHashTable *files = &se->open.files;
+    for (uint32_t i = 0; i <= files->mask; i++) {
+        if (files->slots[i].id == MYDB_HASH_TABLE_EMPTY_ID) continue;
+        DiskManager *dm = (DiskManager *)files->slots[i].value.ptr;
+        disk_close(dm);
+        free(dm);
+    }
+    se->open.num_files = 0;
+    mydb_hash_table_destroy(files);
     se->initialized = 0;
-    return MYDB_OK;
+    return rc;
 }
 
 int storage_flush_all_dirty(StorageEngine *se)
@@ -400,13 +482,15 @@ int storage_flush_all_dirty(StorageEngine *se)
 
 /* Evict all pages from the buffer pool without flushing.
  * Used by partition_manager on ROLLBACK to discard in-memory dirty
- * changes — the disk retains the pre-transaction data. */
+ * changes — the disk retains the pre-transaction data.
+ * Only the pages of open tables: a closed table's dirty pages survive
+ * ROLLBACK (review finding 5). The WAL replaces this path. */
 int storage_evict_all(StorageEngine *se)
 {
     if (!se || !se->initialized) return MYDB_OK;
     for (int i = 0; i < MAX_TABLES; i++) {
-        if (se->open_tables[i].is_open)
-            bp_evict_table(&se->bp, se->open_tables[i].id);
+        if (se->open.entries[i].is_open)
+            bp_evict_table(&se->bp, se->open.entries[i].id);
     }
     return MYDB_OK;
 }
@@ -496,15 +580,15 @@ int storage_create_table(StorageEngine *se, RelationDef *rel)
     disk_close(&dm);
     if (rc != MYDB_OK) { disk_destroy(path); return MYDB_ERR; }
 
-    /* Open the table under its real id: the roots are made with the
-     * open table's DiskManager, the one the buffer pool writes through. */
+    /* Open the table under its real id: its file goes into the files
+     * hash, where the buffer pool finds it for the roots below. */
     OpenTable *ot = open_table(se, rel);
     if (!ot) { disk_destroy(path); return MYDB_ERR; }
 
     /* The clustered root, then one root per UNIQUE index, each an empty
      * leaf, left dirty for the commit to write. */
     uint32_t pno;
-    uint8_t *page = bp_alloc_page(&se->bp, &ot->dm, ot->id, &pno);
+    uint8_t *page = bp_alloc_page(&se->bp, ot->id, &pno);
     if (!page) goto fail;
     page_init(page, pno, PAGE_TYPE_DATA);
     bp_unpin_page(&se->bp, ot->id, pno, 1);
@@ -512,7 +596,7 @@ int storage_create_table(StorageEngine *se, RelationDef *rel)
     ot->clustered.root_page_no = pno;
 
     for (int i = 0; i < rel->num_secondary_indexes; i++) {
-        page = bp_alloc_page(&se->bp, &ot->dm, ot->id, &pno);
+        page = bp_alloc_page(&se->bp, ot->id, &pno);
         if (!page) goto fail;
         page_init(page, pno, PAGE_TYPE_INDEX);
         bp_unpin_page(&se->bp, ot->id, pno, 1);
@@ -522,27 +606,34 @@ int storage_create_table(StorageEngine *se, RelationDef *rel)
     return MYDB_OK;
 
 fail:
-    /* Close the table (its pages go with the file) and remove the file. */
+    /* Drop the table's pages (they go with the file), close the table,
+     * close and forget the file, and remove it. */
+    bp_evict_table(&se->bp, ot->id);
     close_table(se, ot);
+    forget_file(se, ot->id);
     disk_destroy(path);
     return MYDB_ERR;
 }
 
 /*
- * Close the open handle for (schema_name, table_name) if cached and unlink
- * its file.
+ * Close the open handle for table_id if cached, close and forget its file,
+ * and unlink the file (the names build its path).
  *
  * v3: no SchemaFile or Catalog side-effects.  partition_manager calls
  * schema_remove_relation() and cat_track_alloc() around this call.
  */
-int storage_drop_table(StorageEngine *se,
+int storage_drop_table(StorageEngine *se, int table_id,
                        const char *schema_name, const char *table_name)
 {
     if (!se || !se->initialized || !schema_name || !table_name)
         return MYDB_ERR;
 
-    OpenTable *ot = find_open(se, schema_name, table_name);
+    /* The pages go with the file: drop them without writing. A closed
+     * table can still have pages in the pool, so this runs either way. */
+    bp_evict_table(&se->bp, table_id);
+    OpenTable *ot = find_open(se, table_id);
     if (ot) close_table(se, ot);
+    forget_file(se, table_id);
 
     char path[512];
     if (build_path(se, path, sizeof(path), schema_name, table_name) != MYDB_OK)
@@ -583,12 +674,11 @@ int storage_add_index(StorageEngine *se, RelationDef *rel, int col_idx)
     OpenTable *ot = open_table(se, rel);
     if (!ot) return MYDB_ERR;
 
-    /* Allocate a new root page for the secondary B-tree */
+    /* Allocate a new root page for the secondary B-tree (through the
+     * buffer pool, like the roots storage_create_table makes) */
     uint32_t sec_pno;
-    int rc = disk_alloc_page(&ot->dm, &sec_pno);
-    if (rc != MYDB_OK) return rc;
-
-    uint8_t *sp = bp_fetch_page(&se->bp, &ot->dm, ot->id, sec_pno);
+    int rc;
+    uint8_t *sp = bp_alloc_page(&se->bp, ot->id, &sec_pno);
     if (!sp) return MYDB_ERR;
     page_init(sp, sec_pno, PAGE_TYPE_INDEX);
     bp_unpin_page(&se->bp, ot->id, sec_pno, 1);
@@ -601,7 +691,7 @@ int storage_add_index(StorageEngine *se, RelationDef *rel, int col_idx)
 
     /* Wire up the BTree handle in the open-table slot */
     uint8_t is_sec = rel->columns[col_idx].is_unique ? 1 : 2;
-    btree_init(&ot->secondary[idx_slot], &se->bp, &ot->dm, ot->id,
+    btree_init(&ot->secondary[idx_slot], &se->bp, ot->id,
                sec_pno, rel->columns[col_idx].type,
                rel->columns[rel->pk_col_idx].type, is_sec);
 
@@ -654,7 +744,7 @@ int storage_add_index(StorageEngine *se, RelationDef *rel, int col_idx)
 static int read_record_by_rid(StorageEngine *se, OpenTable *ot, RID rid,
                                uint8_t *rec_out, uint16_t *len_out)
 {
-    uint8_t *page = bp_fetch_page(&se->bp, &ot->dm, ot->id, rid.page_no);
+    uint8_t *page = bp_fetch_page(&se->bp, ot->id, rid.page_no);
     if (!page) return MYDB_ERR;
 
     uint16_t data_off, data_sz;
@@ -743,7 +833,6 @@ int storage_insert(StorageEngine *se, RelationDef *rel,
         }
     }
 
-    se->last_written_dm = &ot->dm;
     if (rid_out) *rid_out = rid;
     return MYDB_OK;
 }
@@ -788,8 +877,8 @@ int storage_delete(StorageEngine *se, RelationDef *rel, Value *pk, RID rid)
     uint16_t data_off, data_sz;
 
     if (rid.page_no != INVALID_PAGE && rid.page_no != 0 &&
-        rid.page_no < ot->dm.num_pages) {
-        page = bp_fetch_page(&se->bp, &ot->dm, ot->id, rid.page_no);
+        rid.page_no < table_file(se, ot->id)->num_pages) {
+        page = bp_fetch_page(&se->bp, ot->id, rid.page_no);
         int still_here = 0;
         if (page) {
             PageHeader hdr;
@@ -815,7 +904,7 @@ int storage_delete(StorageEngine *se, RelationDef *rel, Value *pk, RID rid)
         pos.page_no = res.page_no;
         pos.slot_no = res.slot_no;
 
-        page = bp_fetch_page(&se->bp, &ot->dm, ot->id, pos.page_no);
+        page = bp_fetch_page(&se->bp, ot->id, pos.page_no);
         if (!page) return MYDB_ERR;
         if (page_get_record(page, pos.slot_no, &data_off, &data_sz) != MYDB_OK) {
             bp_unpin_page(&se->bp, ot->id, pos.page_no, 0);
@@ -959,7 +1048,6 @@ int storage_update(StorageEngine *se, RelationDef *rel,
         if (rc != MYDB_OK) return rc;
     }
 
-    se->last_written_dm = &ot->dm;
     return MYDB_OK;
 }
 
@@ -990,7 +1078,7 @@ Row *storage_get_by_index(StorageEngine *se, RelationDef *rel,
     if (btree_search(&ot->secondary[sec_idx], key, &sec_res) != MYDB_OK) return NULL;
     if (!sec_res.found) return NULL;
 
-    uint8_t *sec_page = bp_fetch_page(&se->bp, &ot->dm, ot->id, sec_res.page_no);
+    uint8_t *sec_page = bp_fetch_page(&se->bp, ot->id, sec_res.page_no);
     if (!sec_page) return NULL;
 
     uint16_t doff, dsz;
@@ -1047,6 +1135,7 @@ Cursor *storage_scan_by_index(StorageEngine *se, RelationDef *rel,
         : btree_cursor_open   (&ot->secondary[sec_idx], &sc->btree_cur);
     if (rc != MYDB_OK) { free(sc); return NULL; }
 
+    ot->n_cursors++;   /* the entry stays open while the cursor is */
     return (Cursor *)sc;
 }
 
@@ -1065,7 +1154,7 @@ Row *storage_get_by_pk(StorageEngine *se, RelationDef *rel, Value *pk)
     if (btree_search(&ot->clustered, pk, &res) != MYDB_OK) return NULL;
     if (!res.found) return NULL;
 
-    uint8_t *page = bp_fetch_page(&se->bp, &ot->dm, ot->id, res.page_no);
+    uint8_t *page = bp_fetch_page(&se->bp, ot->id, res.page_no);
     if (!page) return NULL;
 
     uint16_t data_off, data_sz;
@@ -1113,6 +1202,7 @@ Cursor *storage_scan(StorageEngine *se, RelationDef *rel)
         return NULL;
     }
 
+    ot->n_cursors++;   /* the entry stays open while the cursor is */
     return (Cursor *)sc;
 }
 
@@ -1136,6 +1226,7 @@ Cursor *storage_scan_from(StorageEngine *se, RelationDef *rel, Value *lo)
         return NULL;
     }
 
+    ot->n_cursors++;   /* the entry stays open while the cursor is */
     return (Cursor *)sc;
 }
 
@@ -1203,6 +1294,7 @@ void cursor_close(Cursor *cur)
     if (!cur) return;
     StorageScan *sc = (StorageScan *)cur;
     btree_cursor_close(&sc->btree_cur);
+    sc->ot->n_cursors--;
     free(sc);
 }
 
@@ -1249,5 +1341,5 @@ uint32_t storage_table_page_count(StorageEngine *se, const RelationDef *rel)
     if (!se || !rel) return 0;
     OpenTable *ot = open_table(se, rel);
     if (!ot) return 0;
-    return ot->dm.num_pages;
+    return table_file(se, ot->id)->num_pages;
 }

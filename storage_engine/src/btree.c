@@ -188,12 +188,11 @@ static uint16_t build_internal_record(const uint8_t *key, uint16_t klen,
 /*  BTree initialise                                                  */
 /* ================================================================== */
 
-void btree_init(BTree *bt, BufferPool *bp, DiskManager *dm,
+void btree_init(BTree *bt, BufferPool *bp,
                 int table_id, uint32_t root_page_no,
                 DataType key_type, DataType pk_type, uint8_t is_secondary)
 {
     bt->bp           = bp;
-    bt->dm           = dm;
     bt->table_id     = table_id;
     bt->root_page_no = root_page_no;
     bt->key_type     = key_type;
@@ -365,7 +364,7 @@ static int search_encoded(BTree *bt, const uint8_t *enc_key, uint16_t enc_len,
 
     /* Descend from root to leaf */
     while (1) {
-        uint8_t *page = bp_fetch_page(bt->bp, bt->dm, bt->table_id, cur_pno);
+        uint8_t *page = bp_fetch_page(bt->bp, bt->table_id, cur_pno);
         if (!page) return MYDB_ERR;
 
         PageHeader hdr;
@@ -382,7 +381,7 @@ static int search_encoded(BTree *bt, const uint8_t *enc_key, uint16_t enc_len,
                 uint32_t next = hdr.next_page;
                 bp_unpin_page(bt->bp, bt->table_id, cur_pno, 0);
                 cur_pno = next;
-                page = bp_fetch_page(bt->bp, bt->dm, bt->table_id, cur_pno);
+                page = bp_fetch_page(bt->bp, bt->table_id, cur_pno);
                 if (!page) return MYDB_ERR;
                 page_read_header(page, &hdr);
                 slot  = 0;
@@ -434,7 +433,7 @@ static int leaf_split(BTree *bt, uint32_t left_pno,
                       uint8_t *sep_key_out, uint16_t *sep_klen_out,
                       uint32_t *right_pno_out)
 {
-    uint8_t *left = bp_fetch_page(bt->bp, bt->dm, bt->table_id, left_pno);
+    uint8_t *left = bp_fetch_page(bt->bp, bt->table_id, left_pno);
     if (!left) return MYDB_ERR;
 
     /*
@@ -472,7 +471,7 @@ static int leaf_split(BTree *bt, uint32_t left_pno,
 
     /* Allocate new right page */
     uint32_t right_pno;
-    uint8_t *right = bp_alloc_page(bt->bp, bt->dm, bt->table_id, &right_pno);
+    uint8_t *right = bp_alloc_page(bt->bp, bt->table_id, &right_pno);
     if (!right) { bp_unpin_page(bt->bp, bt->table_id, left_pno, 0); return MYDB_ERR; }
     PageType leaf_type = bt->is_secondary ? PAGE_TYPE_INDEX : PAGE_TYPE_DATA;
     page_init(right, right_pno, leaf_type);
@@ -493,7 +492,7 @@ static int leaf_split(BTree *bt, uint32_t left_pno,
 
     /* Update the old right neighbour's prev pointer if it exists */
     if (orig_next != INVALID_PAGE) {
-        uint8_t *nbr = bp_fetch_page(bt->bp, bt->dm, bt->table_id, orig_next);
+        uint8_t *nbr = bp_fetch_page(bt->bp, bt->table_id, orig_next);
         if (nbr) {
             PageHeader nhdr; page_read_header(nbr, &nhdr);
             nhdr.prev_page = right_pno;
@@ -532,7 +531,7 @@ static int internal_split(BTree *bt, uint32_t int_pno,
                            uint8_t *sep_key_out, uint16_t *sep_klen_out,
                            uint32_t *right_pno_out)
 {
-    uint8_t *page = bp_fetch_page(bt->bp, bt->dm, bt->table_id, int_pno);
+    uint8_t *page = bp_fetch_page(bt->bp, bt->table_id, int_pno);
     if (!page) return MYDB_ERR;
 
     /* Copy all records into scratch before page_init zeroes the page */
@@ -566,7 +565,7 @@ static int internal_split(BTree *bt, uint32_t int_pno,
 
     /* Allocate new right internal page */
     uint32_t right_pno;
-    uint8_t *right = bp_alloc_page(bt->bp, bt->dm, bt->table_id, &right_pno);
+    uint8_t *right = bp_alloc_page(bt->bp, bt->table_id, &right_pno);
     if (!right) { bp_unpin_page(bt->bp, bt->table_id, int_pno, 0); return MYDB_ERR; }
     page_init(right, right_pno, PAGE_TYPE_INTERNAL);
 
@@ -638,7 +637,7 @@ int btree_insert(BTree *bt, const Value *key,
     /* --- Empty tree: create the first root leaf page --- */
     if (bt->root_page_no == INVALID_PAGE) {
         uint32_t root_pno;
-        uint8_t *root = bp_alloc_page(bt->bp, bt->dm, bt->table_id, &root_pno);
+        uint8_t *root = bp_alloc_page(bt->bp, bt->table_id, &root_pno);
         if (!root) return MYDB_ERR;
         page_init(root, root_pno, bt->is_secondary ? PAGE_TYPE_INDEX : PAGE_TYPE_DATA);
 
@@ -662,7 +661,7 @@ int btree_insert(BTree *bt, const Value *key,
     /* Descend to the correct leaf, recording the path */
     uint32_t cur_pno = bt->root_page_no;
     while (1) {
-        uint8_t *page = bp_fetch_page(bt->bp, bt->dm, bt->table_id, cur_pno);
+        uint8_t *page = bp_fetch_page(bt->bp, bt->table_id, cur_pno);
         if (!page) return MYDB_ERR;
 
         PageHeader hdr;
@@ -691,7 +690,7 @@ int btree_insert(BTree *bt, const Value *key,
     }
 
     /* `cur_pno` is now the leaf page. Try to insert directly. */
-    uint8_t *leaf = bp_fetch_page(bt->bp, bt->dm, bt->table_id, cur_pno);
+    uint8_t *leaf = bp_fetch_page(bt->bp, bt->table_id, cur_pno);
     if (!leaf) return MYDB_ERR;
 
     uint16_t at = find_insertion_slot(bt, leaf, enc_key, enc_len);
@@ -733,7 +732,7 @@ int btree_insert(BTree *bt, const Value *key,
     if (split_at_end) {
         /* New empty last leaf after the full one; the separator is the
          * new key, so the insert below puts the record there. */
-        uint8_t *right = bp_alloc_page(bt->bp, bt->dm, bt->table_id, &right_pno);
+        uint8_t *right = bp_alloc_page(bt->bp, bt->table_id, &right_pno);
         if (!right) return MYDB_ERR;
         page_init(right, right_pno, bt->is_secondary ? PAGE_TYPE_INDEX : PAGE_TYPE_DATA);
         PageHeader rhdr;
@@ -743,7 +742,7 @@ int btree_insert(BTree *bt, const Value *key,
         page_write_header(right, &rhdr);
         bp_unpin_page(bt->bp, bt->table_id, right_pno, 1);
 
-        uint8_t *left = bp_fetch_page(bt->bp, bt->dm, bt->table_id, cur_pno);
+        uint8_t *left = bp_fetch_page(bt->bp, bt->table_id, cur_pno);
         if (!left) return MYDB_ERR;
         PageHeader lhdr;
         page_read_header(left, &lhdr);
@@ -761,7 +760,7 @@ int btree_insert(BTree *bt, const Value *key,
     int cmp = tree_key_compare(bt, enc_key, enc_len, sep_key, sep_klen);
     uint32_t insert_pno = (cmp < 0) ? cur_pno : right_pno;
 
-    uint8_t *ins_page = bp_fetch_page(bt->bp, bt->dm, bt->table_id, insert_pno);
+    uint8_t *ins_page = bp_fetch_page(bt->bp, bt->table_id, insert_pno);
     if (!ins_page) return MYDB_ERR;
 
     uint16_t ins_at = find_insertion_slot(bt, ins_page, enc_key, enc_len);
@@ -777,7 +776,7 @@ int btree_insert(BTree *bt, const Value *key,
      */
     for (int level = depth - 2; level >= 0; level--) {
         uint32_t parent_pno = path[level];
-        uint8_t *parent = bp_fetch_page(bt->bp, bt->dm, bt->table_id, parent_pno);
+        uint8_t *parent = bp_fetch_page(bt->bp, bt->table_id, parent_pno);
         if (!parent) return MYDB_ERR;
 
         /* Build internal record: [sep_key_len:2][sep_key][right_pno:4] */
@@ -810,7 +809,7 @@ int btree_insert(BTree *bt, const Value *key,
              * keys stay on the old parent.
              */
             uint32_t new_int_pno;
-            uint8_t *new_int = bp_alloc_page(bt->bp, bt->dm, bt->table_id, &new_int_pno);
+            uint8_t *new_int = bp_alloc_page(bt->bp, bt->table_id, &new_int_pno);
             if (!new_int) return MYDB_ERR;
             page_init(new_int, new_int_pno, PAGE_TYPE_INTERNAL);
             PageHeader nhdr;
@@ -833,7 +832,7 @@ int btree_insert(BTree *bt, const Value *key,
         /* Insert the int_rec into the correct half of the split parent */
         cmp = tree_key_compare(bt, sep_key, sep_klen, new_sep, new_sep_len);
         uint32_t ins_pno = (cmp < 0) ? parent_pno : new_right_pno;
-        uint8_t *ins_par = bp_fetch_page(bt->bp, bt->dm, bt->table_id, ins_pno);
+        uint8_t *ins_par = bp_fetch_page(bt->bp, bt->table_id, ins_pno);
         if (ins_par) {
             uint16_t at2 = find_insertion_slot(bt, ins_par, sep_key, sep_klen);
             page_insert_record(ins_par, int_rec, int_rec_len, at2);
@@ -866,9 +865,9 @@ int btree_insert(BTree *bt, const Value *key,
 
     /* 1. Copy the root's contents (the left half) to a new page. */
     uint32_t new_left_pno;
-    uint8_t *new_left = bp_alloc_page(bt->bp, bt->dm, bt->table_id, &new_left_pno);
+    uint8_t *new_left = bp_alloc_page(bt->bp, bt->table_id, &new_left_pno);
     if (!new_left) return MYDB_ERR;
-    uint8_t *root = bp_fetch_page(bt->bp, bt->dm, bt->table_id, root_pno);
+    uint8_t *root = bp_fetch_page(bt->bp, bt->table_id, root_pno);
     if (!root) { bp_unpin_page(bt->bp, bt->table_id, new_left_pno, 0); return MYDB_ERR; }
     memcpy(new_left, root, PAGE_SIZE);
 
@@ -884,7 +883,7 @@ int btree_insert(BTree *bt, const Value *key,
      *    already right_pno). An internal page's prev_page is its leftmost
      *    child, which is right as it is. */
     if (root_was_leaf) {
-        uint8_t *right = bp_fetch_page(bt->bp, bt->dm, bt->table_id, right_pno);
+        uint8_t *right = bp_fetch_page(bt->bp, bt->table_id, right_pno);
         if (!right) { bp_unpin_page(bt->bp, bt->table_id, root_pno, 0); return MYDB_ERR; }
         PageHeader r_hdr;
         page_read_header(right, &r_hdr);
@@ -936,7 +935,7 @@ int btree_delete(BTree *bt, const Value *key, const Value *pk)
     if (search_encoded(bt, enc_key, enc_len, 0, &res) != MYDB_OK) return MYDB_ERR;
     if (!res.found) return MYDB_ERR_NOT_FOUND;
 
-    uint8_t *page = bp_fetch_page(bt->bp, bt->dm, bt->table_id, res.page_no);
+    uint8_t *page = bp_fetch_page(bt->bp, bt->table_id, res.page_no);
     if (!page) return MYDB_ERR;
 
     int rc = page_delete_record(page, res.slot_no);
@@ -958,7 +957,7 @@ static uint32_t find_leftmost_leaf(BTree *bt)
 
     uint32_t pno = bt->root_page_no;
     while (1) {
-        uint8_t *page = bp_fetch_page(bt->bp, bt->dm, bt->table_id, pno);
+        uint8_t *page = bp_fetch_page(bt->bp, bt->table_id, pno);
         if (!page) return INVALID_PAGE;
 
         PageHeader hdr;
@@ -983,7 +982,7 @@ uint8_t btree_compute_height(BTree *bt)
     uint32_t pno = bt->root_page_no;
 
     while (1) {
-        uint8_t *page = bp_fetch_page(bt->bp, bt->dm, bt->table_id, pno);
+        uint8_t *page = bp_fetch_page(bt->bp, bt->table_id, pno);
         if (!page) return h;   /* best-effort on I/O error */
         h++;
 
@@ -1039,7 +1038,7 @@ int btree_cursor_next(Cursor *cur, uint8_t *data_out, uint16_t *len)
     if (cur->done) return MYDB_ERR_NOT_FOUND;
 
     while (!cur->done) {
-        uint8_t *page = bp_fetch_page(cur->tree->bp, cur->tree->dm,
+        uint8_t *page = bp_fetch_page(cur->tree->bp,
                                        cur->tree->table_id, cur->page_no);
         if (!page) return MYDB_ERR;
 

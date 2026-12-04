@@ -85,9 +85,10 @@ int pctx_close(PartitionCtx *ctx)
 {
     if (!ctx) return MYDB_OK;
 
-    /* storage_shutdown must precede pb_destroy — it flushes dirty pages
-     * for all open tables before we close their SchemaFile handles. */
-    storage_shutdown(&ctx->storage);
+    /* storage_shutdown must precede pb_destroy — it flushes every dirty
+     * page, of open and closed tables, before we close their SchemaFile handles.
+     * Its flush error is returned at the end; the rest still closes. */
+    int rc = storage_shutdown(&ctx->storage);
 
     if (ctx->schema_cache) {
         /* pb_flush_all is a safety net; storage_shutdown above already
@@ -99,7 +100,7 @@ int pctx_close(PartitionCtx *ctx)
         ctx->schema_cache = NULL;
     }
 
-    return MYDB_OK;
+    return rc;
 }
 
 /* ------------------------------------------------------------------ */

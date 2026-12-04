@@ -144,7 +144,7 @@ static void test_survives_restart(void)
     check_untouched("after restart");
 }
 
-/* n (id PK, a UNIQUE, g indexed), created empty: no root page yet */
+/* n (id PK, a UNIQUE, g indexed), created empty: empty roots only */
 static void create_n(void)
 {
     sql("DROP TABLE n;");

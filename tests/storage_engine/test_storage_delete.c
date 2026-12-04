@@ -180,12 +180,13 @@ static int indexes_match(StorageEngine *se, RelationDef *rel, int groups)
     return ok;
 }
 
-static OpenTable *find_open(StorageEngine *se, const char *name)
+/* The open table with this table_id (the cache is keyed by id). */
+static OpenTable *find_open(StorageEngine *se, int table_id)
 {
     for (int i = 0; i < MAX_TABLES; i++)
-        if (se->open_tables[i].is_open &&
-            strcmp(se->open_tables[i].name, name) == 0)
-            return &se->open_tables[i];
+        if (se->open.entries[i].is_open &&
+            se->open.entries[i].id == table_id)
+            return &se->open.entries[i];
     return NULL;
 }
 
@@ -252,19 +253,19 @@ static void test_bad_rids(void)
     CHECK(storage_create_table(se, &rel) == MYDB_OK && load_t(se, &rel, 5000, 7),
           "5000 rows");
 
-    OpenTable *ot = find_open(se, "t");
+    OpenTable *ot = find_open(se, (int)rel.table_id);
     CHECK(ot != NULL, "table is open");
     uint32_t croot = ot->clustered.root_page_no;
     uint32_t sroot = ot->secondary[0].root_page_no;
     printf("  (clustered root page %u, code index root page %u, %u pages)\n",
-           croot, sroot, ot->dm.num_pages);
+           croot, sroot, storage_table_page_count(se, &rel));
 
     RID r;
     r = NO_RID;
     CHECK(del(se, &rel, 100, r) == MYDB_OK && !exists(se, &rel, 100), "no rid: search");
     r.page_no = 0; r.slot_no = 0;
     CHECK(del(se, &rel, 101, r) == MYDB_OK && !exists(se, &rel, 101), "rid on page 0 (file header)");
-    r.page_no = ot->dm.num_pages; r.slot_no = 0;
+    r.page_no = storage_table_page_count(se, &rel); r.slot_no = 0;
     CHECK(del(se, &rel, 102, r) == MYDB_OK && !exists(se, &rel, 102), "rid one past the last page");
     r.page_no = 0xFFFFFFF0u; r.slot_no = 3;
     CHECK(del(se, &rel, 103, r) == MYDB_OK && !exists(se, &rel, 103), "rid far past the end");
@@ -289,7 +290,7 @@ static void test_secondary_page_with_same_bytes(void)
     for (int i = 1; i <= 20; i++)
         insert_t(se, &rel, int_val(i), int_val(i), int_val(0));
 
-    OpenTable *ot = find_open(se, "t");
+    OpenTable *ot = find_open(se, (int)rel.table_id);
     RID r = { ot->secondary[0].root_page_no, 0 };
     Value k = int_val(1);
     CHECK(storage_delete(se, &rel, &k, r) == MYDB_OK, "delete 1 with a rid on the code index");
@@ -442,7 +443,7 @@ static void test_dangling_index_entry(void)
 
     /* remove rows 10 and 11 from the clustered tree only, leaving their
      * grp entries: what a failed secondary delete would leave */
-    OpenTable *ot = find_open(se, "t");
+    OpenTable *ot = find_open(se, (int)rel.table_id);
     Value k10 = int_val(10), k11 = int_val(11);
     CHECK(btree_delete(&ot->clustered, &k10, NULL) == MYDB_OK &&
           btree_delete(&ot->clustered, &k11, NULL) == MYDB_OK,
@@ -510,9 +511,9 @@ static void test_varchar_pk(void)
         if (storage_insert(se, &rel, &row, 1, &rid) != MYDB_OK) ok = 0;
     }
     CHECK(ok, "12000 rows with long keys");
-    OpenTable *ot = find_open(se, "v");
+    OpenTable *ot = find_open(se, (int)rel.table_id);
     uint8_t height = btree_compute_height(&ot->clustered);
-    printf("  (tree height %u, %u pages)\n", height, ot->dm.num_pages);
+    printf("  (tree height %u, %u pages)\n", height, storage_table_page_count(se, &rel));
     CHECK(height >= 3, "tree has a middle internal level");
 
     /* take every rid, delete every third row in forward order (stale rids) */

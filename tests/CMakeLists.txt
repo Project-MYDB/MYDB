@@ -13,7 +13,7 @@ endforeach()
 # Pure storage_engine modules (stateless I/O layer).
 set(STORAGE_ONLY_TEST_MODULES
     disk_manager page buffer_pool btree relation_def storage_null_index storage_secondary_pk
-    storage_delete storage_insert)
+    storage_delete storage_insert open_table_cache)
 
 foreach(mod ${STORAGE_ONLY_TEST_MODULES})
     add_executable(test_${mod} storage_engine/test_${mod}.c)

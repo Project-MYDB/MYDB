@@ -19,7 +19,7 @@ extern "C" {
  *
  * Responsibilities (storage_engine only):
  *   - Buffer pool (LRU frame cache)
- *   - Open-table cache (DiskManager + BTree handles)
+ *   - Open-table cache (BTree handles, and the table files by table_id)
  *   - Raw B+ tree insert / delete / search
  *   - Path building from the filesystem context stored in the struct
  *
@@ -48,15 +48,63 @@ extern "C" {
 /* ------------------------------------------------------------------ */
 /*  One entry in the open-table cache                                   */
 /* ------------------------------------------------------------------ */
+/*
+ * Keyed by table_id alone: ids come from one counter per partition
+ * (cat_alloc_table_id) and never change, so an id names one table across
+ * all the partition's schemas. The entry used to be keyed by
+ * (schema_name, name) and to embed the table's DiskManager; the names are
+ * now only used to build the file path (taken from the RelationDef), and
+ * the DiskManager lives in OpenTableCache.files.
+ *
+ * n_cursors: open cursors on the table. A cursor keeps a pointer to its
+ * entry, so an entry with n_cursors > 0 is never closed to make room.
+ */
 typedef struct {
-    char        name[MAX_TABLE_NAME];
-    char        schema_name[32]; /* owning schema — cache is keyed by (schema,name) */
-    int         id;             /* table_id used with the buffer pool */
-    DiskManager dm;
+    int         id;             /* table_id: the key, and the id used with the buffer pool */
     BTree       clustered;
     BTree       secondary[MAX_SECONDARY_IDX];
     int         is_open;
+    int         n_cursors;      /* storage_scan* add 1, cursor_close takes 1 */
 } OpenTable;
+
+/*
+ * The files hash: 2^OPEN_TABLE_FILES_BITS slots, at most half of them
+ * used (see mydb_hash_table.h), so at most OPEN_TABLE_MAX_FILES files.
+ * 4096 slots x 16 B = 64 KB.
+ */
+#define OPEN_TABLE_FILES_BITS  12
+#define OPEN_TABLE_MAX_FILES   (1 << (OPEN_TABLE_FILES_BITS - 1))
+static_assert(OPEN_TABLE_MAX_FILES >= MAX_TABLES,
+              "the files hash must hold a file for every open table");
+
+/* ------------------------------------------------------------------ */
+/*  Open-table cache                                                    */
+/* ------------------------------------------------------------------ */
+/*
+ * entries: the open tables (their B+ tree handles), MAX_TABLES of them.
+ *
+ * lru: the open entries by entry number, most recently used first. When
+ * every entry is in use, open_table closes the least recently used one
+ * that has no open cursor. Closing an entry does not touch the buffer
+ * pool: the table's pages, dirty or not, stay there and are written by
+ * eviction or the commit like any other page (the pool finds the file in
+ * files, which keeps it).
+ *
+ * files: (table_id, 0) -> DiskManager*, the only place a table's
+ * DiskManager is kept. Each DiskManager is malloc'd, so its address
+ * never changes. The buffer pool finds a page's file here by the page's
+ * table_id (bp_init gets &files), so no frame or tree holds a pointer
+ * that could go stale. A file is added when its table is first opened
+ * and removed (closed and freed) only by DROP TABLE, a failed CREATE
+ * TABLE, or shutdown.
+ */
+typedef struct {
+    OpenTable     entries[MAX_TABLES];
+    int           num_open;     /* entries with is_open */
+    MydbLruList   lru;          /* open entries, MRU first */
+    MydbHashTable files;
+    int           num_files;    /* DiskManagers in files */
+} OpenTableCache;
 
 /* ------------------------------------------------------------------ */
 /*  StorageEngine — one per PartitionCtx, no global singleton          */
@@ -71,10 +119,8 @@ typedef struct StorageEngine {
     char        partition_path[256];
 
     BufferPool  bp;
-    OpenTable   open_tables[MAX_TABLES];
-    int         num_open;
+    OpenTableCache open;
     int         initialized;
-    DiskManager *last_written_dm; /* track for fsync on commit */
 } StorageEngine;
 
 /* ------------------------------------------------------------------ */
@@ -100,14 +146,17 @@ int storage_init(StorageEngine *se);
 
 /* Flush all dirty pages, close all open table handles, and free the
  * buffer pool's LRU list and page hash. Call before freeing the
- * PartitionCtx. */
+ * PartitionCtx. Returns the flush error if a page could not be written;
+ * everything is still freed (the caller is closing the partition). */
 int storage_shutdown(StorageEngine *se);
 
 /* Flush every dirty page without closing tables.
  * Called by partition_manager before evicting a schema from Cache 2. */
 int storage_flush_all_dirty(StorageEngine *se);
 
-/* Evict all pages from the buffer pool without flushing (used on ROLLBACK). */
+/* Evict all pages from the buffer pool without flushing (used on ROLLBACK).
+ * Only the pages of open tables: a closed table's dirty pages survive
+ * ROLLBACK (review finding 5). The WAL replaces this path. */
 int storage_evict_all(StorageEngine *se);
 
 /* ------------------------------------------------------------------ */
@@ -140,10 +189,12 @@ void storage_set_context(StorageEngine *se,
 int storage_create_table(StorageEngine *se, RelationDef *rel);
 
 /*
- * Close the open handle for (schema_name, table_name) if cached and unlink
- * its file.  Does NOT touch SchemaFile or Catalog.
+ * Close the open handle for table_id if cached, close and forget its
+ * file, and unlink the file. The names only build the file's path, so
+ * the file is removed even if the table was never opened.
+ * Does NOT touch SchemaFile or Catalog.
  */
-int storage_drop_table(StorageEngine *se,
+int storage_drop_table(StorageEngine *se, int table_id,
                        const char *schema_name, const char *table_name);
 
 /*

@@ -11,11 +11,14 @@
  *
  * The key is two numbers: for the buffer pool it is (table_id, page_no)
  * and the value is a frame. The value is a union so other owners can
- * store a pointer instead (added with its first user).
+ * store a pointer instead: the storage engine's open-table cache maps
+ * (table_id, 0) to the table's DiskManager (find_ptr / add_ptr). One
+ * table uses one kind of value only.
  *
  * id 0 marks an empty slot, so a key's id must be 1 or more (add asserts
  * it). Table ids and schema ids start at 1 (partition.c, cat_create).
- * The value is then free: any frame number or any pointer, NULL included.
+ * The value is then free: any frame number, or any pointer but NULL
+ * (find_ptr returns NULL for "not found").
  *
  * Open addressing with linear probing: an entry lives in the slot array
  * itself. If its slot is taken, it goes in the next free slot after
@@ -51,7 +54,7 @@ typedef struct {
     int32_t  id;                   /* table_id for the buffer pool; 0 = empty slot */
     union {
         int32_t  frame;            /* buffer pool frame */
-        void    *ptr;              /* for owners that store a pointer */
+        void    *ptr;              /* open-table cache: the DiskManager */
     } value;                       /* 8 bytes: the slot stays 16 bytes */
 } MydbHashTableSlot;
 
@@ -78,6 +81,14 @@ int mydb_hash_table_find_frame(const MydbHashTable *h, int32_t id, uint32_t numb
 /* Record that (id, number) is in frame. id must be 1 or more, and the
  * key must not be in the table already. */
 void mydb_hash_table_add_frame(MydbHashTable *h, int32_t id, uint32_t number, int32_t frame);
+
+/* Return the pointer stored for (id, number), or NULL if it is not in
+ * the table. */
+void *mydb_hash_table_find_ptr(const MydbHashTable *h, int32_t id, uint32_t number);
+
+/* Record that (id, number) maps to ptr. id must be 1 or more, ptr not
+ * NULL, and the key must not be in the table already. */
+void mydb_hash_table_add_ptr(MydbHashTable *h, int32_t id, uint32_t number, void *ptr);
 
 /* Forget (id, number). Does nothing if it is not in the table. */
 void mydb_hash_table_remove(MydbHashTable *h, int32_t id, uint32_t number);

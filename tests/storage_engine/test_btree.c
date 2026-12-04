@@ -22,18 +22,35 @@ static DiskManager dm;
 static BufferPool  bp;
 static BTree       bt;
 
+/* The pool finds the table's file by TABLE_ID here ((table_id, 0) ->
+ * DiskManager*, the storage engine's open-table cache in the engine). */
+static MydbHashTable files;
+
+static void init_pool(void)
+{
+    mydb_hash_table_init(&files, 6);
+    mydb_hash_table_add_ptr(&files, TABLE_ID, 0, &dm);
+    bp_init(&bp, &files);
+}
+
+static void destroy_pool(void)
+{
+    bp_destroy(&bp);
+    mydb_hash_table_destroy(&files);
+}
+
 static void setup(void)
 {
     unlink(TEST_FILE);
     disk_create(&dm, TEST_FILE);
-    bp_init(&bp);
-    btree_init(&bt, &bp, &dm, TABLE_ID, INVALID_PAGE, TYPE_INT, TYPE_INT, 0);
+    init_pool();
+    btree_init(&bt, &bp, TABLE_ID, INVALID_PAGE, TYPE_INT, TYPE_INT, 0);
 }
 
 static void teardown(void)
 {
     bp_flush_table(&bp, TABLE_ID);
-    bp_destroy(&bp);
+    destroy_pool();
     disk_close(&dm);
     unlink(TEST_FILE);
 }
@@ -216,8 +233,8 @@ static void test_varchar_key(void)
 
     unlink(TEST_FILE);
     disk_create(&dm, TEST_FILE);
-    bp_init(&bp);
-    btree_init(&bt, &bp, &dm, TABLE_ID, INVALID_PAGE, TYPE_VARCHAR, TYPE_VARCHAR, 0);
+    init_pool();
+    btree_init(&bt, &bp, TABLE_ID, INVALID_PAGE, TYPE_VARCHAR, TYPE_VARCHAR, 0);
 
     Value k; k.type = TYPE_VARCHAR; k.is_null = 0;
     uint8_t rec[64]; RID rid;
@@ -265,7 +282,7 @@ static void test_varchar_key(void)
     CHECK(ordered,    "varchar scan is in alphabetical order");
 
     bp_flush_table(&bp, TABLE_ID);
-    bp_destroy(&bp);
+    destroy_pool();
     disk_close(&dm);
     unlink(TEST_FILE);
 }
@@ -352,7 +369,7 @@ static int search_matches_linear(int key, int want_found)
     if (btree_search(&bt, &kv, &r) != MYDB_OK) return 0;
     if (r.found != want_found) return 0;
 
-    uint8_t *page = bp_fetch_page(&bp, &dm, TABLE_ID, r.page_no);
+    uint8_t *page = bp_fetch_page(&bp, TABLE_ID, r.page_no);
     if (!page) return 0;
     int ok = (r.slot_no == linear_first_slot(page, key));
     bp_unpin_page(&bp, TABLE_ID, r.page_no, 0);
@@ -452,7 +469,7 @@ static int sec_insert(int key, int pk)
 /* Key and PK of the entry a search result points to; 0 if none there. */
 static int entry_at(BTreeSearchResult r, int *key, int *pk)
 {
-    uint8_t *page = bp_fetch_page(&bp, &dm, TABLE_ID, r.page_no);
+    uint8_t *page = bp_fetch_page(&bp, TABLE_ID, r.page_no);
     if (!page) return 0;
     uint16_t doff, dsz;
     int ok = (page_get_record(page, r.slot_no, &doff, &dsz) == MYDB_OK);
@@ -486,7 +503,7 @@ static void test_binary_search_first_of_duplicates(void)
 {
     printf("\n[test_binary_search_first_of_duplicates]\n");
     setup();
-    btree_init(&bt, &bp, &dm, TABLE_ID, INVALID_PAGE, TYPE_INT, TYPE_INT, 2);
+    btree_init(&bt, &bp, TABLE_ID, INVALID_PAGE, TYPE_INT, TYPE_INT, 2);
 
     /* 1..300 once each (PK = key), and key 150 thirty more times with
      * PKs 1030, 1029, ..., 1001: inserted in falling PK order */
@@ -531,7 +548,7 @@ static void test_duplicates_span_leaves(void)
 {
     printf("\n[test_duplicates_span_leaves]\n");
     setup();
-    btree_init(&bt, &bp, &dm, TABLE_ID, INVALID_PAGE, TYPE_INT, TYPE_INT, 2);
+    btree_init(&bt, &bp, TABLE_ID, INVALID_PAGE, TYPE_INT, TYPE_INT, 2);
 
     /* 6000 entries: every third has key 7, the rest keys 10000 + i */
     const int N = 6000;
@@ -577,7 +594,7 @@ static void test_duplicates_span_leaves(void)
 /* Free bytes on page pno (pinned and unpinned here). */
 static uint16_t free_bytes(uint32_t pno)
 {
-    uint8_t *p = bp_fetch_page(&bp, &dm, TABLE_ID, pno);
+    uint8_t *p = bp_fetch_page(&bp, TABLE_ID, pno);
     uint16_t f = p ? page_free_space(p) : PAGE_SIZE;
     if (p) bp_unpin_page(&bp, TABLE_ID, pno, 0);
     return f;
@@ -586,7 +603,7 @@ static uint16_t free_bytes(uint32_t pno)
 static PageHeader header_of(uint32_t pno)
 {
     PageHeader h; memset(&h, 0, sizeof(h));
-    uint8_t *p = bp_fetch_page(&bp, &dm, TABLE_ID, pno);
+    uint8_t *p = bp_fetch_page(&bp, TABLE_ID, pno);
     if (p) { page_read_header(p, &h); bp_unpin_page(&bp, TABLE_ID, pno, 0); }
     return h;
 }
@@ -621,8 +638,8 @@ static void test_ascending_fills_pages(void)
     printf("\n[test_ascending_fills_pages]\n");
     unlink(TEST_FILE);
     disk_create(&dm, TEST_FILE);
-    bp_init(&bp);
-    btree_init(&bt, &bp, &dm, TABLE_ID, INVALID_PAGE, TYPE_VARCHAR, TYPE_VARCHAR, 0);
+    init_pool();
+    btree_init(&bt, &bp, TABLE_ID, INVALID_PAGE, TYPE_VARCHAR, TYPE_VARCHAR, 0);
 
     const int N = 60000;
     int failures = 0;
@@ -635,7 +652,7 @@ static void test_ascending_fills_pages(void)
 
     /* Level below the root: the root's leftmost child, then one child
      * per root record. All are internal pages. */
-    uint8_t *root = bp_fetch_page(&bp, &dm, TABLE_ID, bt.root_page_no);
+    uint8_t *root = bp_fetch_page(&bp, TABLE_ID, bt.root_page_no);
     uint32_t mids[64]; int n_mid = 0;
     if (root) {
         PageHeader rh; page_read_header(root, &rh);
@@ -705,8 +722,8 @@ static void root_keeps_its_page(int random_order)
 {
     unlink(TEST_FILE);
     disk_create(&dm, TEST_FILE);
-    bp_init(&bp);
-    btree_init(&bt, &bp, &dm, TABLE_ID, INVALID_PAGE, TYPE_VARCHAR, TYPE_VARCHAR, 0);
+    init_pool();
+    btree_init(&bt, &bp, TABLE_ID, INVALID_PAGE, TYPE_VARCHAR, TYPE_VARCHAR, 0);
 
     const int N = 30000;
     int *keys = malloc(sizeof(int) * N);

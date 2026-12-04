@@ -57,8 +57,8 @@ typedef struct {
 /* ------------------------------------------------------------------ */
 typedef struct {
     BufferPool  *bp;
-    DiskManager *dm;
-    int          table_id;
+    int          table_id;      /* the pool finds the table's file by this id
+                                   (it used to hold a DiskManager *dm too) */
     uint32_t     root_page_no;  /* INVALID_PAGE when tree is empty */
     DataType     key_type;
     DataType     pk_type;       /* secondary trees: type of the PK stored
@@ -124,7 +124,7 @@ int btree_key_compare(const uint8_t *a, uint16_t alen,
 /* ------------------------------------------------------------------ */
 
 /* Initialize a BTree handle (does not create any pages). */
-void btree_init(BTree *bt, BufferPool *bp, DiskManager *dm,
+void btree_init(BTree *bt, BufferPool *bp,
                 int table_id, uint32_t root_page_no,
                 DataType key_type, DataType pk_type, uint8_t is_secondary);
 

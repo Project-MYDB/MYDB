@@ -269,6 +269,36 @@ static void test_id_zero_is_empty(void)
     mydb_hash_table_destroy(&h);
 }
 
+/* Pointer values (the open-table cache: (table_id, 0) -> DiskManager*).
+ * Keys that collide, a removal that shifts the others back, and "not
+ * found" as NULL. */
+static void test_pointers(void)
+{
+    printf("\n[test_pointers]\n");
+    MydbHashTable h;
+    mydb_hash_table_init(&h, 6);
+    int obj[40];
+
+    CHECK(mydb_hash_table_find_ptr(&h, 1, 0) == NULL, "empty table: NULL");
+    for (int t = 1; t <= 32; t++)                  /* half full */
+        mydb_hash_table_add_ptr(&h, t, 0, &obj[t]);
+    int ok = 1;
+    for (int t = 1; t <= 32; t++)
+        if (mydb_hash_table_find_ptr(&h, t, 0) != &obj[t]) ok = 0;
+    CHECK(ok, "every pointer found");
+    CHECK(mydb_hash_table_find_ptr(&h, 33, 0) == NULL &&
+          mydb_hash_table_find_ptr(&h, 1, 1) == NULL, "missing keys: NULL");
+
+    for (int t = 1; t <= 32; t += 2) mydb_hash_table_remove(&h, t, 0);
+    ok = 1;
+    for (int t = 1; t <= 32; t++) {
+        void *want = (t % 2) ? NULL : (void *)&obj[t];
+        if (mydb_hash_table_find_ptr(&h, t, 0) != want) ok = 0;
+    }
+    CHECK(ok, "after removing the odd ids: odd gone, even still found");
+    mydb_hash_table_destroy(&h);
+}
+
 /* A small table (the size another owner might pick): 64 slots, filled to
  * half, then emptied, every lookup right along the way. */
 static void test_small_table(void)
@@ -310,6 +340,7 @@ int main(void)
     test_init_destroy();
     test_small_table();
     test_id_zero_is_empty();
+    test_pointers();
     test_empty();
     test_add_find();
     test_spread();
