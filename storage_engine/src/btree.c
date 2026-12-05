@@ -108,6 +108,20 @@ void btree_key_decode(const uint8_t *data, uint16_t len, DataType type, Value *o
     (void)len;
 }
 
+uint16_t btree_key_field_len(const uint8_t *enc, DataType type)
+{
+    switch (type) {
+    case TYPE_INT:
+    case TYPE_DATE:     return 4;
+    case TYPE_DECIMAL:
+    case TYPE_DATETIME: return 8;
+    case TYPE_BOOL:
+    case TYPE_ENUM:     return 1;
+    case TYPE_VARCHAR:  return (uint16_t)(2 + (((uint16_t)enc[0] << 8) | enc[1]));
+    }
+    return 0;
+}
+
 int btree_key_compare(const uint8_t *a, uint16_t alen,
                       const uint8_t *b, uint16_t blen,
                       DataType type)
@@ -140,7 +154,9 @@ int btree_key_compare(const uint8_t *a, uint16_t alen,
 /*    [key_len:2B][key_bytes:key_len][child_page_no:4B]               */
 /*                                                                    */
 /*  Secondary leaf record layout:                                     */
-/*    [key_len:2B][key_bytes:key_len][page_no:4B][slot_no:2B]         */
+/*    [key_len:2B][col_key_bytes][pk_bytes]  key_len covers both      */
+/*  (T-033, T-036). A secondary tree's key is (column key, PK), so    */
+/*  its internal records hold that pair as the separator.             */
 /* ================================================================== */
 
 /* Extract the encoded key from a record stored in a page. */
@@ -172,15 +188,15 @@ static uint16_t build_internal_record(const uint8_t *key, uint16_t klen,
 /*  BTree initialise                                                  */
 /* ================================================================== */
 
-void btree_init(BTree *bt, BufferPool *bp, DiskManager *dm,
+void btree_init(BTree *bt, BufferPool *bp,
                 int table_id, uint32_t root_page_no,
-                DataType key_type, uint8_t is_secondary)
+                DataType key_type, DataType pk_type, uint8_t is_secondary)
 {
     bt->bp           = bp;
-    bt->dm           = dm;
     bt->table_id     = table_id;
     bt->root_page_no = root_page_no;
     bt->key_type     = key_type;
+    bt->pk_type      = pk_type;
     bt->is_secondary = is_secondary;
 }
 
@@ -189,57 +205,104 @@ void btree_init(BTree *bt, BufferPool *bp, DiskManager *dm,
 /* ================================================================== */
 
 /*
+ * Compare two keys of this tree.
+ *
+ * Clustered tree: one key (the PK).
+ * Secondary tree: [column key][PK] (T-036, as InnoDB). The column keys
+ * are compared first, the PKs only when the column keys are equal, so two
+ * rows with the same column value still have different entries. A search
+ * key may hold the column key only (a lookup or scan by value): then it
+ * is equal to every entry with that value, because only the parts both
+ * sides have are compared (InnoDB compares a search tuple with fewer
+ * fields the same way).
+ */
+static int tree_key_compare(const BTree *bt,
+                            const uint8_t *a, uint16_t alen,
+                            const uint8_t *b, uint16_t blen)
+{
+    if (!bt->is_secondary)
+        return btree_key_compare(a, alen, b, blen, bt->key_type);
+
+    uint16_t la = btree_key_field_len(a, bt->key_type);
+    uint16_t lb = btree_key_field_len(b, bt->key_type);
+    int r = btree_key_compare(a, la, b, lb, bt->key_type);
+    if (r != 0) return r;
+    if (alen == la || blen == lb) return 0;   /* one side has no PK part */
+    return btree_key_compare(a + la, (uint16_t)(alen - la),
+                             b + lb, (uint16_t)(blen - lb), bt->pk_type);
+}
+
+/* Compare the key of the record in directory slot i with `key`.
+ * The key is compared where it sits in the page ([key_len:2][key]),
+ * not copied out first with record_get_key. */
+static int slot_key_compare(const BTree *bt, const uint8_t *page, uint16_t i,
+                            const uint8_t *key, uint16_t klen)
+{
+    const uint8_t *rec   = page + page_dir_get(page, i);
+    uint16_t       rklen = ((uint16_t)rec[0] << 8) | rec[1];
+
+    return tree_key_compare(bt, rec + 2, rklen, key, klen);
+}
+
+/*
+ * Binary search of the page directory. The directory is in key order
+ * and holds only live records (page_delete_record removes the slot), so
+ * halving the range each step is safe.
+ *
+ *   include_equal = 1: first slot whose key >= key
+ *   include_equal = 0: first slot whose key >  key
+ *
+ * Returns num_dir_slots if no slot qualifies. With a search key that
+ * matches several entries (a column value only, in a secondary tree),
+ * include_equal = 1 gives the FIRST of them.
+ */
+static uint16_t directory_search(const BTree *bt, const uint8_t *page,
+                                    const uint8_t *key, uint16_t klen,
+                                    int include_equal)
+{
+    uint16_t lo = 0, hi = page_dir_count(page);   /* answer is in [lo, hi] */
+    while (lo < hi) {
+        uint16_t mid = (uint16_t)(lo + (hi - lo) / 2);
+        int cmp = slot_key_compare(bt, page, mid, key, klen);
+        if (cmp < 0 || (cmp == 0 && !include_equal))
+            lo = (uint16_t)(mid + 1);   /* slot mid is too small: answer is right of it */
+        else
+            hi = mid;                   /* slot mid qualifies: answer is mid or left of it */
+    }
+    return lo;
+}
+
+/*
  * Search a leaf page for an encoded key.
  *
- * Iterates the directory in key order. With the directory maintained
- * in key order, this is a straight scan (could be binary-searched as
- * a future perf optimization).
+ * The directory is maintained in key order, so this is a binary search
+ * (directory_search) instead of the old straight scan.
  *
  *   found_out = 1, slot_out = matching slot           — exact match
  *   found_out = 0, slot_out = first slot whose key > key (insertion point);
  *                  num_dir_slots if all slots' keys are < key
  */
-static void leaf_search(const uint8_t *page, const uint8_t *key, uint16_t klen,
-                        DataType type, uint16_t *slot_out, uint8_t *found_out)
+static void leaf_search(const BTree *bt, const uint8_t *page,
+                        const uint8_t *key, uint16_t klen,
+                        uint16_t *slot_out, uint8_t *found_out)
 {
-    uint16_t n = page_dir_count(page);
-    *found_out = 0;
-    *slot_out  = n;
+    uint16_t n    = page_dir_count(page);
+    uint16_t slot = directory_search(bt, page, key, klen, 1);
 
-    for (uint16_t i = 0; i < n; i++) {
-        uint16_t doff = page_dir_get(page, i);
-
-        uint8_t  rk[MAX_VARCHAR_LEN + 2];
-        uint16_t rklen;
-        record_get_key(page + doff, rk, &rklen);
-
-        int cmp = btree_key_compare(rk, rklen, key, klen, type);
-        if (cmp == 0) { *slot_out = i; *found_out = 1; return; }
-        if (cmp >  0) { *slot_out = i; return; }
-    }
+    *slot_out  = slot;
+    *found_out = (slot < n &&
+                  slot_key_compare(bt, page, slot, key, klen) == 0);
 }
 
 /*
  * Find the slot index in a leaf or internal page where a record with
  * the given key should be inserted (first slot whose key >= search key,
- * or num_dir_slots if all are <).
+ * or num_dir_slots if all are <). Binary search, see directory_search.
  */
-static uint16_t find_insertion_slot(const uint8_t *page,
-                                    const uint8_t *key, uint16_t klen,
-                                    DataType type)
+static uint16_t find_insertion_slot(const BTree *bt, const uint8_t *page,
+                                    const uint8_t *key, uint16_t klen)
 {
-    uint16_t n = page_dir_count(page);
-    for (uint16_t i = 0; i < n; i++) {
-        uint16_t doff = page_dir_get(page, i);
-
-        uint8_t  rk[MAX_VARCHAR_LEN + 2];
-        uint16_t rklen;
-        record_get_key(page + doff, rk, &rklen);
-
-        if (btree_key_compare(rk, rklen, key, klen, type) >= 0)
-            return i;
-    }
-    return n;
+    return directory_search(bt, page, key, klen, 1);
 }
 
 /*
@@ -247,35 +310,47 @@ static uint16_t find_insertion_slot(const uint8_t *page,
  * Internal records are ordered by separator key in the directory; we
  * follow the rightmost separator <= search key, or the leftmost child
  * (stored in prev_page) if all separators are > key.
+ *
+ * Binary search: find the first separator > key; the one before it is
+ * the rightmost separator <= key.
+ *
+ * first_equal = 1 is the other rule, for a search that must reach the
+ * FIRST of several equal entries (a secondary tree searched by column
+ * value only, T-036): follow the rightmost separator < key, i.e. the
+ * child before the first separator >= key. With rows sharing a value,
+ * a separator can equal the value while the child to its left still
+ * holds entries with that value; the default rule would skip them.
+ * InnoDB does the same: a PAGE_CUR_GE search uses PAGE_CUR_L on the
+ * non-leaf levels (btr_cur_search_to_nth_level).
  */
-static uint32_t internal_search(const uint8_t *page, const uint8_t *key,
-                                  uint16_t klen, DataType type)
+static uint32_t internal_search(const BTree *bt, const uint8_t *page,
+                                  const uint8_t *key, uint16_t klen,
+                                  int first_equal)
 {
-    uint16_t n = page_dir_count(page);
+    uint16_t first_above = directory_search(bt, page, key, klen, first_equal);
 
-    PageHeader hdr;
-    page_read_header(page, &hdr);
-    uint32_t child = hdr.prev_page; /* leftmost child page */
-
-    for (uint16_t i = 0; i < n; i++) {
-        uint16_t doff = page_dir_get(page, i);
-
-        uint8_t  rk[MAX_VARCHAR_LEN + 2];
-        uint16_t rklen;
-        record_get_key(page + doff, rk, &rklen);
-
-        int cmp = btree_key_compare(rk, rklen, key, klen, type);
-        if (cmp > 0) break;
-        child = record_get_child(page + doff);
+    if (first_above == 0) {
+        PageHeader hdr;
+        page_read_header(page, &hdr);
+        return hdr.prev_page; /* leftmost child page */
     }
-    return child;
+    uint16_t doff = page_dir_get(page, (uint16_t)(first_above - 1));
+    return record_get_child(page + doff);
 }
 
 /* ================================================================== */
 /*  btree_search                                                      */
 /* ================================================================== */
 
-int btree_search(BTree *bt, const Value *key, BTreeSearchResult *result)
+/*
+ * Search for an encoded key. first_equal picks the descent rule (see
+ * internal_search). With first_equal = 1 the first entry >= key can be
+ * the first entry of a later leaf (every entry of the leaf reached is
+ * < key), so the search then moves right along the leaf chain, past any
+ * empty leaves, to the next entry.
+ */
+static int search_encoded(BTree *bt, const uint8_t *enc_key, uint16_t enc_len,
+                          int first_equal, BTreeSearchResult *result)
 {
     result->found = 0;
 
@@ -285,15 +360,11 @@ int btree_search(BTree *bt, const Value *key, BTreeSearchResult *result)
         return MYDB_OK;
     }
 
-    /* Encode the key once */
-    uint8_t  enc_key[MAX_VARCHAR_LEN + 2];
-    uint16_t enc_len = btree_key_encode(key, enc_key);
-
     uint32_t cur_pno = bt->root_page_no;
 
     /* Descend from root to leaf */
     while (1) {
-        uint8_t *page = bp_fetch_page(bt->bp, bt->dm, bt->table_id, cur_pno);
+        uint8_t *page = bp_fetch_page(bt->bp, bt->table_id, cur_pno);
         if (!page) return MYDB_ERR;
 
         PageHeader hdr;
@@ -303,7 +374,20 @@ int btree_search(BTree *bt, const Value *key, BTreeSearchResult *result)
             /* Leaf page — do the final search */
             uint16_t slot;
             uint8_t  found;
-            leaf_search(page, enc_key, enc_len, bt->key_type, &slot, &found);
+            leaf_search(bt, page, enc_key, enc_len, &slot, &found);
+
+            while (first_equal && slot == page_dir_count(page) &&
+                   hdr.next_page != INVALID_PAGE) {
+                uint32_t next = hdr.next_page;
+                bp_unpin_page(bt->bp, bt->table_id, cur_pno, 0);
+                cur_pno = next;
+                page = bp_fetch_page(bt->bp, bt->table_id, cur_pno);
+                if (!page) return MYDB_ERR;
+                page_read_header(page, &hdr);
+                slot  = 0;
+                found = (page_dir_count(page) > 0 &&
+                         slot_key_compare(bt, page, 0, enc_key, enc_len) == 0);
+            }
             bp_unpin_page(bt->bp, bt->table_id, cur_pno, 0);
 
             result->page_no = cur_pno;
@@ -313,10 +397,20 @@ int btree_search(BTree *bt, const Value *key, BTreeSearchResult *result)
         }
 
         /* Internal page — find child to follow */
-        uint32_t child = internal_search(page, enc_key, enc_len, bt->key_type);
+        uint32_t child = internal_search(bt, page, enc_key, enc_len, first_equal);
         bp_unpin_page(bt->bp, bt->table_id, cur_pno, 0);
         cur_pno = child;
     }
+}
+
+int btree_search(BTree *bt, const Value *key, BTreeSearchResult *result)
+{
+    uint8_t  enc_key[MAX_VARCHAR_LEN + 2];
+    uint16_t enc_len = btree_key_encode(key, enc_key);
+
+    /* A secondary tree is searched by column value only, which can match
+     * several entries: go to the first of them (T-036). */
+    return search_encoded(bt, enc_key, enc_len, bt->is_secondary != 0, result);
 }
 
 /* ================================================================== */
@@ -339,7 +433,7 @@ static int leaf_split(BTree *bt, uint32_t left_pno,
                       uint8_t *sep_key_out, uint16_t *sep_klen_out,
                       uint32_t *right_pno_out)
 {
-    uint8_t *left = bp_fetch_page(bt->bp, bt->dm, bt->table_id, left_pno);
+    uint8_t *left = bp_fetch_page(bt->bp, bt->table_id, left_pno);
     if (!left) return MYDB_ERR;
 
     /*
@@ -377,7 +471,7 @@ static int leaf_split(BTree *bt, uint32_t left_pno,
 
     /* Allocate new right page */
     uint32_t right_pno;
-    uint8_t *right = bp_alloc_page(bt->bp, bt->dm, bt->table_id, &right_pno);
+    uint8_t *right = bp_alloc_page(bt->bp, bt->table_id, &right_pno);
     if (!right) { bp_unpin_page(bt->bp, bt->table_id, left_pno, 0); return MYDB_ERR; }
     PageType leaf_type = bt->is_secondary ? PAGE_TYPE_INDEX : PAGE_TYPE_DATA;
     page_init(right, right_pno, leaf_type);
@@ -398,7 +492,7 @@ static int leaf_split(BTree *bt, uint32_t left_pno,
 
     /* Update the old right neighbour's prev pointer if it exists */
     if (orig_next != INVALID_PAGE) {
-        uint8_t *nbr = bp_fetch_page(bt->bp, bt->dm, bt->table_id, orig_next);
+        uint8_t *nbr = bp_fetch_page(bt->bp, bt->table_id, orig_next);
         if (nbr) {
             PageHeader nhdr; page_read_header(nbr, &nhdr);
             nhdr.prev_page = right_pno;
@@ -437,7 +531,7 @@ static int internal_split(BTree *bt, uint32_t int_pno,
                            uint8_t *sep_key_out, uint16_t *sep_klen_out,
                            uint32_t *right_pno_out)
 {
-    uint8_t *page = bp_fetch_page(bt->bp, bt->dm, bt->table_id, int_pno);
+    uint8_t *page = bp_fetch_page(bt->bp, bt->table_id, int_pno);
     if (!page) return MYDB_ERR;
 
     /* Copy all records into scratch before page_init zeroes the page */
@@ -471,7 +565,7 @@ static int internal_split(BTree *bt, uint32_t int_pno,
 
     /* Allocate new right internal page */
     uint32_t right_pno;
-    uint8_t *right = bp_alloc_page(bt->bp, bt->dm, bt->table_id, &right_pno);
+    uint8_t *right = bp_alloc_page(bt->bp, bt->table_id, &right_pno);
     if (!right) { bp_unpin_page(bt->bp, bt->table_id, int_pno, 0); return MYDB_ERR; }
     page_init(right, right_pno, PAGE_TYPE_INTERNAL);
 
@@ -517,13 +611,33 @@ int btree_insert(BTree *bt, const Value *key,
                  const uint8_t *record, uint16_t record_len,
                  RID *out_rid)
 {
-    uint8_t  enc_key[MAX_VARCHAR_LEN + 2];
-    uint16_t enc_len = btree_key_encode(key, enc_key);
+    /*
+     * The key that places the record. Clustered tree: the PK. Secondary
+     * tree: (column key, PK), which is the key part of the record itself
+     * (T-036), so it is read from the record.
+     */
+    uint8_t  enc_key[BTREE_MAX_KEY];
+    uint16_t enc_len;
+    if (bt->is_secondary) {
+        enc_len = ((uint16_t)record[0] << 8) | record[1];
+        memcpy(enc_key, record + 2, enc_len);
+    } else {
+        enc_len = btree_key_encode(key, enc_key);
+    }
+
+    /* Unique secondary: no other entry may have this column value. The
+     * entry keys all differ (they include the PK), so this is a search by
+     * the value alone. */
+    if (bt->is_secondary == 1) {
+        BTreeSearchResult r;
+        if (btree_search(bt, key, &r) != MYDB_OK) return MYDB_ERR;
+        if (r.found) return MYDB_ERR_DUPLICATE;
+    }
 
     /* --- Empty tree: create the first root leaf page --- */
     if (bt->root_page_no == INVALID_PAGE) {
         uint32_t root_pno;
-        uint8_t *root = bp_alloc_page(bt->bp, bt->dm, bt->table_id, &root_pno);
+        uint8_t *root = bp_alloc_page(bt->bp, bt->table_id, &root_pno);
         if (!root) return MYDB_ERR;
         page_init(root, root_pno, bt->is_secondary ? PAGE_TYPE_INDEX : PAGE_TYPE_DATA);
 
@@ -547,7 +661,7 @@ int btree_insert(BTree *bt, const Value *key,
     /* Descend to the correct leaf, recording the path */
     uint32_t cur_pno = bt->root_page_no;
     while (1) {
-        uint8_t *page = bp_fetch_page(bt->bp, bt->dm, bt->table_id, cur_pno);
+        uint8_t *page = bp_fetch_page(bt->bp, bt->table_id, cur_pno);
         if (!page) return MYDB_ERR;
 
         PageHeader hdr;
@@ -556,29 +670,30 @@ int btree_insert(BTree *bt, const Value *key,
         if (hdr.page_type != PAGE_TYPE_INTERNAL) {
             /* Leaf found — check for duplicate key */
             uint16_t slot; uint8_t found;
-            leaf_search(page, enc_key, enc_len, bt->key_type, &slot, &found);
+            leaf_search(bt, page, enc_key, enc_len, &slot, &found);
             bp_unpin_page(bt->bp, bt->table_id, cur_pno, 0);
 
-            /* Non-unique secondary indexes (is_secondary==2) allow duplicate
-             * keys — all rows with the same key sit adjacent in leaf order,
-             * so a range cursor naturally reads them all. */
-            if (found && bt->is_secondary != 2) return MYDB_ERR_DUPLICATE;
+            /* Clustered: the PK exists. Secondary: this exact (key, PK)
+             * entry exists. Rows sharing a column value in a non-unique
+             * index have different PKs, so they never get here: they sit
+             * next to each other in PK order (T-036). */
+            if (found) return MYDB_ERR_DUPLICATE;
             path[depth++] = cur_pno;
             break;
         }
 
         /* Internal page */
-        uint32_t child = internal_search(page, enc_key, enc_len, bt->key_type);
+        uint32_t child = internal_search(bt, page, enc_key, enc_len, 0);
         bp_unpin_page(bt->bp, bt->table_id, cur_pno, 0);
         path[depth++] = cur_pno;
         cur_pno = child;
     }
 
     /* `cur_pno` is now the leaf page. Try to insert directly. */
-    uint8_t *leaf = bp_fetch_page(bt->bp, bt->dm, bt->table_id, cur_pno);
+    uint8_t *leaf = bp_fetch_page(bt->bp, bt->table_id, cur_pno);
     if (!leaf) return MYDB_ERR;
 
-    uint16_t at = find_insertion_slot(leaf, enc_key, enc_len, bt->key_type);
+    uint16_t at = find_insertion_slot(bt, leaf, enc_key, enc_len);
     int rc = page_insert_record(leaf, record, record_len, at);
 
     if (rc == MYDB_OK) {
@@ -588,6 +703,21 @@ int btree_insert(BTree *bt, const Value *key,
         return MYDB_OK;
     }
 
+    /*
+     * Split at the end (T-018, the PostgreSQL rule): the leaf is the last
+     * leaf of the tree and the new key is bigger than every key in it.
+     * That is the ascending-key pattern (AUTO_INCREMENT, timestamps).
+     * A middle split would leave the left half half-empty forever, since
+     * every later key is bigger and goes right. Instead the full leaf is
+     * left as it is and the new key starts a new, empty last leaf. Any
+     * other split (random keys, an UPDATE re-inserting an old key) stays
+     * a middle split.
+     */
+    PageHeader leaf_hdr;
+    page_read_header(leaf, &leaf_hdr);
+    int split_at_end = (at == page_dir_count(leaf) &&
+                        leaf_hdr.next_page == INVALID_PAGE);
+
     bp_unpin_page(bt->bp, bt->table_id, cur_pno, 0);
 
     /* Only a full page should drive us into a split. Any other error
@@ -595,21 +725,45 @@ int btree_insert(BTree *bt, const Value *key,
     if (rc != MYDB_ERR_FULL) return rc;
 
     /* --- Leaf is full: split and propagate up the path --- */
-    uint8_t  sep_key[MAX_VARCHAR_LEN + 2];
+    uint8_t  sep_key[BTREE_MAX_KEY];
     uint16_t sep_klen;
     uint32_t right_pno;
 
-    if (leaf_split(bt, cur_pno, sep_key, &sep_klen, &right_pno) != MYDB_OK)
+    if (split_at_end) {
+        /* New empty last leaf after the full one; the separator is the
+         * new key, so the insert below puts the record there. */
+        uint8_t *right = bp_alloc_page(bt->bp, bt->table_id, &right_pno);
+        if (!right) return MYDB_ERR;
+        page_init(right, right_pno, bt->is_secondary ? PAGE_TYPE_INDEX : PAGE_TYPE_DATA);
+        PageHeader rhdr;
+        page_read_header(right, &rhdr);
+        rhdr.prev_page = cur_pno;
+        rhdr.next_page = INVALID_PAGE;
+        page_write_header(right, &rhdr);
+        bp_unpin_page(bt->bp, bt->table_id, right_pno, 1);
+
+        uint8_t *left = bp_fetch_page(bt->bp, bt->table_id, cur_pno);
+        if (!left) return MYDB_ERR;
+        PageHeader lhdr;
+        page_read_header(left, &lhdr);
+        lhdr.next_page = right_pno;
+        page_write_header(left, &lhdr);
+        bp_unpin_page(bt->bp, bt->table_id, cur_pno, 1);
+
+        memcpy(sep_key, enc_key, enc_len);
+        sep_klen = enc_len;
+    } else if (leaf_split(bt, cur_pno, sep_key, &sep_klen, &right_pno) != MYDB_OK) {
         return MYDB_ERR;
+    }
 
     /* Now insert the original record into the correct half */
-    int cmp = btree_key_compare(enc_key, enc_len, sep_key, sep_klen, bt->key_type);
+    int cmp = tree_key_compare(bt, enc_key, enc_len, sep_key, sep_klen);
     uint32_t insert_pno = (cmp < 0) ? cur_pno : right_pno;
 
-    uint8_t *ins_page = bp_fetch_page(bt->bp, bt->dm, bt->table_id, insert_pno);
+    uint8_t *ins_page = bp_fetch_page(bt->bp, bt->table_id, insert_pno);
     if (!ins_page) return MYDB_ERR;
 
-    uint16_t ins_at = find_insertion_slot(ins_page, enc_key, enc_len, bt->key_type);
+    uint16_t ins_at = find_insertion_slot(bt, ins_page, enc_key, enc_len);
     page_insert_record(ins_page, record, record_len, ins_at);
     if (out_rid) { out_rid->page_no = insert_pno; out_rid->slot_no = ins_at; }
     bp_unpin_page(bt->bp, bt->table_id, insert_pno, 1);
@@ -622,38 +776,65 @@ int btree_insert(BTree *bt, const Value *key,
      */
     for (int level = depth - 2; level >= 0; level--) {
         uint32_t parent_pno = path[level];
-        uint8_t *parent = bp_fetch_page(bt->bp, bt->dm, bt->table_id, parent_pno);
+        uint8_t *parent = bp_fetch_page(bt->bp, bt->table_id, parent_pno);
         if (!parent) return MYDB_ERR;
 
         /* Build internal record: [sep_key_len:2][sep_key][right_pno:4] */
-        uint8_t  int_rec[MAX_VARCHAR_LEN + 2 + 4 + 2];
+        uint8_t  int_rec[BTREE_MAX_KEY + 2 + 4];
         uint16_t int_rec_len = build_internal_record(sep_key, sep_klen, right_pno, int_rec);
 
-        uint16_t pat = find_insertion_slot(parent, sep_key, sep_klen, bt->key_type);
+        uint16_t pat = find_insertion_slot(bt, parent, sep_key, sep_klen);
         rc = page_insert_record(parent, int_rec, int_rec_len, pat);
         if (rc == MYDB_OK) {
             bp_unpin_page(bt->bp, bt->table_id, parent_pno, 1);
             return MYDB_OK; /* no more splits needed */
         }
 
+        /* The split started at the end of the last leaf, so every parent
+         * on the path is the last page on its level; if the separator also
+         * goes at the end, split this parent at the end too (T-018). */
+        split_at_end = split_at_end && (pat == page_dir_count(parent));
+
         bp_unpin_page(bt->bp, bt->table_id, parent_pno, 0);
 
         /* Only split on a genuinely full parent — propagate other errors. */
         if (rc != MYDB_ERR_FULL) return rc;
 
+        if (split_at_end) {
+            /*
+             * The full parent is left as it is. A new internal page with
+             * no records takes right_pno as its leftmost child (prev_page),
+             * and sep_key is pushed up unchanged to point at it: keys
+             * >= sep_key go to the new page and on to right_pno, smaller
+             * keys stay on the old parent.
+             */
+            uint32_t new_int_pno;
+            uint8_t *new_int = bp_alloc_page(bt->bp, bt->table_id, &new_int_pno);
+            if (!new_int) return MYDB_ERR;
+            page_init(new_int, new_int_pno, PAGE_TYPE_INTERNAL);
+            PageHeader nhdr;
+            page_read_header(new_int, &nhdr);
+            nhdr.prev_page = right_pno;   /* leftmost child */
+            page_write_header(new_int, &nhdr);
+            bp_unpin_page(bt->bp, bt->table_id, new_int_pno, 1);
+
+            right_pno = new_int_pno;      /* sep_key stays the same */
+            continue;
+        }
+
         /* Parent is full — split it too */
-        uint8_t  new_sep[MAX_VARCHAR_LEN + 2];
+        uint8_t  new_sep[BTREE_MAX_KEY];
         uint16_t new_sep_len;
         uint32_t new_right_pno;
         if (internal_split(bt, parent_pno, new_sep, &new_sep_len, &new_right_pno) != MYDB_OK)
             return MYDB_ERR;
 
         /* Insert the int_rec into the correct half of the split parent */
-        cmp = btree_key_compare(sep_key, sep_klen, new_sep, new_sep_len, bt->key_type);
+        cmp = tree_key_compare(bt, sep_key, sep_klen, new_sep, new_sep_len);
         uint32_t ins_pno = (cmp < 0) ? parent_pno : new_right_pno;
-        uint8_t *ins_par = bp_fetch_page(bt->bp, bt->dm, bt->table_id, ins_pno);
+        uint8_t *ins_par = bp_fetch_page(bt->bp, bt->table_id, ins_pno);
         if (ins_par) {
-            uint16_t at2 = find_insertion_slot(ins_par, sep_key, sep_klen, bt->key_type);
+            uint16_t at2 = find_insertion_slot(bt, ins_par, sep_key, sep_klen);
             page_insert_record(ins_par, int_rec, int_rec_len, at2);
             bp_unpin_page(bt->bp, bt->table_id, ins_pno, 1);
         }
@@ -663,29 +844,74 @@ int btree_insert(BTree *bt, const Value *key,
         right_pno = new_right_pno;
     }
 
-    /* --- Root split: create a new root internal page --- */
-    uint32_t new_root_pno;
-    uint8_t *new_root = bp_alloc_page(bt->bp, bt->dm, bt->table_id, &new_root_pno);
-    if (!new_root) return MYDB_ERR;
-    page_init(new_root, new_root_pno, PAGE_TYPE_INTERNAL);
+    /*
+     * --- Root split: the root page keeps its number ---
+     *
+     * The root has split into itself (left half) and right_pno. Instead
+     * of making a new page the root, the left half moves out to a new
+     * page and the root page becomes the parent of both halves (as InnoDB
+     * does, btr_root_raise_and_insert):
+     *
+     *   before:  root [left half]  →  right_pno [right half]
+     *   after:   root [→ new_left | sep_key → right_pno]
+     *
+     * So bt->root_page_no never changes after the tree is created, and
+     * nothing outside the tree (RelationDef.root_page_no) has to follow a
+     * root split. The rows in the left half get new page numbers; a RID
+     * is only a hint (deletes go by PK) and secondary entries hold the
+     * PK, so nothing points at them by page.
+     */
+    uint32_t root_pno = bt->root_page_no;
 
-    /* New root has old root as leftmost child, sep_key → right_pno as first record */
+    /* 1. Copy the root's contents (the left half) to a new page. */
+    uint32_t new_left_pno;
+    uint8_t *new_left = bp_alloc_page(bt->bp, bt->table_id, &new_left_pno);
+    if (!new_left) return MYDB_ERR;
+    uint8_t *root = bp_fetch_page(bt->bp, bt->table_id, root_pno);
+    if (!root) { bp_unpin_page(bt->bp, bt->table_id, new_left_pno, 0); return MYDB_ERR; }
+    memcpy(new_left, root, PAGE_SIZE);
+
+    PageHeader nl_hdr;
+    page_read_header(new_left, &nl_hdr);
+    nl_hdr.page_no = new_left_pno;
+    page_write_header(new_left, &nl_hdr);
+    int root_was_leaf = (nl_hdr.page_type != PAGE_TYPE_INTERNAL);
+    bp_unpin_page(bt->bp, bt->table_id, new_left_pno, 1);
+
+    /* 2. A leaf root: the right half's prev_page pointed at the root; it
+     *    now points at the new left page (whose next_page, copied, is
+     *    already right_pno). An internal page's prev_page is its leftmost
+     *    child, which is right as it is. */
+    if (root_was_leaf) {
+        uint8_t *right = bp_fetch_page(bt->bp, bt->table_id, right_pno);
+        if (!right) { bp_unpin_page(bt->bp, bt->table_id, root_pno, 0); return MYDB_ERR; }
+        PageHeader r_hdr;
+        page_read_header(right, &r_hdr);
+        r_hdr.prev_page = new_left_pno;
+        page_write_header(right, &r_hdr);
+        bp_unpin_page(bt->bp, bt->table_id, right_pno, 1);
+    }
+
+    /* 3. This insert's record may have landed in the left half. */
+    if (out_rid && out_rid->page_no == root_pno) out_rid->page_no = new_left_pno;
+
+    /* 4. The root page becomes the parent: leftmost child = the new left
+     *    page, one record sep_key → right_pno. */
+    page_init(root, root_pno, PAGE_TYPE_INTERNAL);
     PageHeader nr_hdr;
-    page_read_header(new_root, &nr_hdr);
-    nr_hdr.prev_page = bt->root_page_no; /* leftmost child */
-    page_write_header(new_root, &nr_hdr);
+    page_read_header(root, &nr_hdr);
+    nr_hdr.prev_page = new_left_pno; /* leftmost child */
+    page_write_header(root, &nr_hdr);
 
-    uint8_t  int_rec[MAX_VARCHAR_LEN + 2 + 4 + 2];
+    uint8_t  int_rec[BTREE_MAX_KEY + 2 + 4];
     uint16_t int_rec_len = build_internal_record(sep_key, sep_klen, right_pno, int_rec);
-    page_insert_record(new_root, int_rec, int_rec_len, 0);
-    bp_unpin_page(bt->bp, bt->table_id, new_root_pno, 1);
+    page_insert_record(root, int_rec, int_rec_len, 0);
+    bp_unpin_page(bt->bp, bt->table_id, root_pno, 1);
 
-    bt->root_page_no = new_root_pno;
-
-    /* Root page lives in __schema.mydb (RelationDef.root_page_no) — the
-     * caller (pm_insert/pm_update) already snapshots-and-compares
-     * rel->root_page_no around this call and force-flushes the schema
-     * file when it changes. Nothing here reads FileHeader back. */
+    /* bt->root_page_no is unchanged: the root page lives in
+     * __schema.mydb (RelationDef.root_page_no), written once when the
+     * tree is created, and a root split no longer changes it. Nothing
+     * here reads FileHeader back. */
 
     return MYDB_OK;
 }
@@ -694,13 +920,22 @@ int btree_insert(BTree *bt, const Value *key,
 /*  btree_delete                                                      */
 /* ================================================================== */
 
-int btree_delete(BTree *bt, const Value *key)
+int btree_delete(BTree *bt, const Value *key, const Value *pk)
 {
+    /* Clustered: the PK. Secondary: (column key, PK), so only this row's
+     * entry matches, not another row's entry with the same value (T-036). */
+    uint8_t  enc_key[BTREE_MAX_KEY];
+    uint16_t enc_len = btree_key_encode(key, enc_key);
+    if (bt->is_secondary) {
+        if (!pk) return MYDB_ERR;
+        enc_len = (uint16_t)(enc_len + btree_key_encode(pk, enc_key + enc_len));
+    }
+
     BTreeSearchResult res;
-    if (btree_search(bt, key, &res) != MYDB_OK) return MYDB_ERR;
+    if (search_encoded(bt, enc_key, enc_len, 0, &res) != MYDB_OK) return MYDB_ERR;
     if (!res.found) return MYDB_ERR_NOT_FOUND;
 
-    uint8_t *page = bp_fetch_page(bt->bp, bt->dm, bt->table_id, res.page_no);
+    uint8_t *page = bp_fetch_page(bt->bp, bt->table_id, res.page_no);
     if (!page) return MYDB_ERR;
 
     int rc = page_delete_record(page, res.slot_no);
@@ -722,7 +957,7 @@ static uint32_t find_leftmost_leaf(BTree *bt)
 
     uint32_t pno = bt->root_page_no;
     while (1) {
-        uint8_t *page = bp_fetch_page(bt->bp, bt->dm, bt->table_id, pno);
+        uint8_t *page = bp_fetch_page(bt->bp, bt->table_id, pno);
         if (!page) return INVALID_PAGE;
 
         PageHeader hdr;
@@ -747,7 +982,7 @@ uint8_t btree_compute_height(BTree *bt)
     uint32_t pno = bt->root_page_no;
 
     while (1) {
-        uint8_t *page = bp_fetch_page(bt->bp, bt->dm, bt->table_id, pno);
+        uint8_t *page = bp_fetch_page(bt->bp, bt->table_id, pno);
         if (!page) return h;   /* best-effort on I/O error */
         h++;
 
@@ -803,7 +1038,7 @@ int btree_cursor_next(Cursor *cur, uint8_t *data_out, uint16_t *len)
     if (cur->done) return MYDB_ERR_NOT_FOUND;
 
     while (!cur->done) {
-        uint8_t *page = bp_fetch_page(cur->tree->bp, cur->tree->dm,
+        uint8_t *page = bp_fetch_page(cur->tree->bp,
                                        cur->tree->table_id, cur->page_no);
         if (!page) return MYDB_ERR;
 

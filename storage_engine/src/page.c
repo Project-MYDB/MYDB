@@ -451,7 +451,7 @@ void print_page_header(const PageHeader *hdr)
  * is always at doff+0..1. What follows depends on page type:
  *   PAGE_TYPE_DATA     (clustered leaf)  : [vlen:2B][val_bytes]
  *   PAGE_TYPE_INTERNAL (internal node)   : [child_page_no:4B]
- *   PAGE_TYPE_INDEX    (secondary leaf)  : [page_no:4B][slot_no:2B]
+ *   PAGE_TYPE_INDEX    (secondary leaf)  : nothing; key_bytes = [col key][PK] (T-033)
  */
 static uint16_t record_phys_size(const uint8_t *page, uint16_t doff)
 {
@@ -474,10 +474,10 @@ static uint16_t record_phys_size(const uint8_t *page, uint16_t doff)
         return result;
     }
 
-    /* INDEX page */
+    /* INDEX page: [klen:2][key][pk], klen covers both (T-033, T-036) */
     if (hdr.page_type == PAGE_TYPE_INDEX) {
-        uint16_t result = (uint16_t)(2 + klen + 6);
-        /* printf("Physical size = 2 + %u + 6 = %u\n", klen, result); */
+        uint16_t result = (uint16_t)(2 + klen);
+        /* printf("Physical size = 2 + %u = %u\n", klen, result); */
         return result;
     }
 

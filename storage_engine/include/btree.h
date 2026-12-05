@@ -16,8 +16,9 @@
  * Tables with INDEXED (non-unique) columns get a non-unique secondary index
  * (is_secondary=2) — duplicate keys are allowed, all rows with the same key
  * sit adjacent in leaf order.
- * Leaf pages of both secondary index types store (key_value, RID) pairs that
- * point back into the clustered index.
+ * Leaf pages of both secondary index types store (key_value, PK) pairs that
+ * point back into the clustered index; a lookup searches the clustered
+ * tree for that PK (T-033)
  *
  * On-disk record format — clustered leaf:
  *   [key_len:2B][key_bytes][value_len:2B][value_bytes]
@@ -26,7 +27,12 @@
  *   [key_len:2B][key_bytes][child_page_no:4B]
  *
  * On-disk record format — secondary leaf:
- *   [key_len:2B][key_bytes][page_no:4B][slot_no:2B]
+ *   [key_len:2B][key_bytes][pk_bytes]   key_len covers both (T-033, T-036)
+ *
+ * A secondary tree orders entries by (key, PK), as InnoDB does, so every
+ * entry is different even when rows share a key: entries with the same
+ * key sit in PK order, and a delete finds this row's entry exactly. Its
+ * internal pages hold (key, PK) separators too.
  *
  * Key serialisation (Value → bytes):
  *   INT      : 4 bytes big-endian int32  (sign-bit flipped for correct sort)
@@ -51,14 +57,22 @@ typedef struct {
 /* ------------------------------------------------------------------ */
 typedef struct {
     BufferPool  *bp;
-    DiskManager *dm;
-    int          table_id;
+    int          table_id;      /* the pool finds the table's file by this id
+                                   (it used to hold a DiskManager *dm too) */
     uint32_t     root_page_no;  /* INVALID_PAGE when tree is empty */
     DataType     key_type;
+    DataType     pk_type;       /* secondary trees: type of the PK stored
+                                   after the key (T-033); unused when clustered */
     uint8_t      is_secondary;  /* 0 = clustered
                                    1 = unique secondary (UNIQUE col)
                                    2 = non-unique secondary (INDEXED col) */
 } BTree;
+
+/*
+ * Largest key a tree compares: in a secondary tree, the column key and the
+ * PK, each up to VARCHAR(150) + 2B length (T-036).
+ */
+#define BTREE_MAX_KEY  (2 * (MAX_VARCHAR_LEN + 2))
 
 /* ------------------------------------------------------------------ */
 /*  Cursor — iterator for sequential scans                            */
@@ -96,6 +110,10 @@ uint16_t btree_key_encode(const Value *v, uint8_t *out);
 /* Deserialise a byte key back into a Value. */
 void btree_key_decode(const uint8_t *data, uint16_t len, DataType type, Value *out);
 
+/* Byte length of the one encoded key at `enc` (VARCHAR reads its 2B length).
+ * A secondary entry's key is [column key][PK]; this finds where the PK starts. */
+uint16_t btree_key_field_len(const uint8_t *enc, DataType type);
+
 /* Compare two encoded keys of the same type. Returns <0, 0, >0. */
 int btree_key_compare(const uint8_t *a, uint16_t alen,
                       const uint8_t *b, uint16_t blen,
@@ -106,14 +124,18 @@ int btree_key_compare(const uint8_t *a, uint16_t alen,
 /* ------------------------------------------------------------------ */
 
 /* Initialize a BTree handle (does not create any pages). */
-void btree_init(BTree *bt, BufferPool *bp, DiskManager *dm,
+void btree_init(BTree *bt, BufferPool *bp,
                 int table_id, uint32_t root_page_no,
-                DataType key_type, uint8_t is_secondary);
+                DataType key_type, DataType pk_type, uint8_t is_secondary);
 
 /*
  * Search for key in the tree.
  * result->found == 1 if an exact match was found.
  * result->page_no / slot_no point to the leaf position (match or insertion point).
+ *
+ * Secondary tree: key is the column value only. The search lands on the
+ * FIRST entry with that value (several rows can share it), found == 1 if
+ * there is one (T-036).
  */
 int btree_search(BTree *bt, const Value *key, BTreeSearchResult *result);
 
@@ -135,8 +157,12 @@ int btree_insert(BTree *bt, const Value *key,
  * Delete the record with the given key (exact match required).
  * Uses lazy deletion — marks the record as deleted in the page.
  * Returns MYDB_ERR_NOT_FOUND if key does not exist.
+ *
+ * Secondary tree: pk is the row's PK, and only the entry (key, pk) is
+ * deleted, not another row's entry with the same key (T-036).
+ * Clustered tree: pk is NULL.
  */
-int btree_delete(BTree *bt, const Value *key);
+int btree_delete(BTree *bt, const Value *key, const Value *pk);
 
 /* Open a cursor positioned at the leftmost (smallest key) leaf record. */
 int btree_cursor_open(BTree *bt, Cursor *cur);

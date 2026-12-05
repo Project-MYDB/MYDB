@@ -96,18 +96,16 @@ static int quota_headroom(PartitionCtx *ctx, uint32_t headroom_pages)
 /*  storage_table_tree_height() accessor in a future phase.            */
 /* ------------------------------------------------------------------ */
 
-static void reconcile_growth(PartitionCtx *ctx, const char *relation_name,
+static void reconcile_growth(PartitionCtx *ctx, const RelationDef *r,
                               uint32_t pages_before)
 {
-    const char *schema = pctx_active_schema_name(ctx);
-    uint32_t pages_after =
-        storage_table_page_count(&ctx->storage, schema, relation_name);
+    uint32_t pages_after = storage_table_page_count(&ctx->storage, r);
     if (pages_after == pages_before) return;
     int32_t delta = (int32_t)(pages_after - pages_before);
 
     SchemaFile *sf = pctx_active_schema(ctx);
     if (sf) {
-        schema_bump_relation_pages(sf, relation_name, delta);
+        schema_bump_relation_pages(sf, r->relation_name, delta);
         /* Phase 3: schema_bump_relation_pages no longer persists itself —
          * mark Page 0 dirty; pm_commit/pm_rollback (or eviction) resolve it. */
         PBOuterSlot *outer = pctx_active_outer_slot(ctx);
@@ -318,20 +316,26 @@ static int fk_apply_on_delete(PartitionCtx *ctx,
                 continue;
             }
 
-            /* ---- CASCADE / SET_NULL: collect matching RIDs first,
+            /* ---- CASCADE / SET_NULL: collect the matching rows first,
              *     then apply the action outside the scan loop to avoid
              *     cursor invalidation while the table is being mutated.
+             *
+             *     Each row is kept by its PK; its rid is only a hint.
+             *     Deleting one row shifts the slots after it on the same
+             *     page, so a saved rid can point at another row by the
+             *     time it is used. The PK cannot.
              *
              *     Heap-allocated growing array — no arbitrary row cap.
              *     Starts at 64, doubles on overflow.  Freed before every
              *     exit from this iteration. ---- */
-            int   rid_cap = 64;
-            int   nfound  = 0;
-            RID  *rids    = (RID *)malloc((size_t)rid_cap * sizeof(RID));
-            if (!rids) { rc_i = MYDB_ERR; break; }
+            typedef struct { Value pk; RID rid; } RowRef;
+            int     ref_cap = 64;
+            int     nfound  = 0;
+            RowRef *refs    = (RowRef *)malloc((size_t)ref_cap * sizeof(RowRef));
+            if (!refs) { rc_i = MYDB_ERR; break; }
 
             Cursor *cur = storage_scan(&ctx->storage, ref_rel);
-            if (!cur) { free(rids); rc_i = MYDB_ERR; break; }
+            if (!cur) { free(refs); rc_i = MYDB_ERR; break; }
 
             Row *row;
             int  collect_err = 0;
@@ -339,39 +343,45 @@ static int fk_apply_on_delete(PartitionCtx *ctx,
                 if (value_compare(&row->cols[fk_col], pk_val) != 0) continue;
 
                 /* Grow the array if full */
-                if (nfound == rid_cap) {
-                    rid_cap *= 2;
-                    RID *tmp = (RID *)realloc(rids,
-                                              (size_t)rid_cap * sizeof(RID));
+                if (nfound == ref_cap) {
+                    ref_cap *= 2;
+                    RowRef *tmp = (RowRef *)realloc(refs,
+                                                    (size_t)ref_cap * sizeof(RowRef));
                     if (!tmp) { collect_err = 1; break; }
-                    rids = tmp;
+                    refs = tmp;
                 }
-                rids[nfound++] = row->rid;
+                refs[nfound].pk   = row->cols[ref_rel->pk_col_idx];
+                refs[nfound].rid  = row->rid;
+                nfound++;
             }
             cursor_close(cur);
-            if (collect_err) { free(rids); rc_i = MYDB_ERR; break; }
+            if (collect_err) { free(refs); rc_i = MYDB_ERR; break; }
 
-            /* Apply the action for every collected RID. */
+            /* Apply the action for every collected row. A row that is
+             * gone was already removed by a deeper cascade (a table that
+             * references itself), so it is skipped, not an error. */
             int fk_rc = MYDB_OK;
             for (int k = 0; k < nfound; k++) {
                 if (action == FK_ON_DELETE_CASCADE) {
                     /* Recursive: pm_delete may itself cascade further */
-                    fk_rc = pm_delete(ctx, ref_rel, rids[k]);
+                    fk_rc = pm_delete(ctx, ref_rel, &refs[k].pk, refs[k].rid);
+                    if (fk_rc == MYDB_ERR_NOT_FOUND) fk_rc = MYDB_OK;
                     if (fk_rc != MYDB_OK) break;
                 } else {
-                    /* SET_NULL: re-fetch the row, zero the FK column, update */
-                    Row *old_row = storage_get_by_rid(&ctx->storage,
-                                                       ref_rel, rids[k]);
-                    if (!old_row) { fk_rc = MYDB_ERR; break; }
+                    /* SET_NULL: re-fetch the row by PK, so its rid is
+                     * where the row is now, zero the FK column, update */
+                    Row *old_row = storage_get_by_pk(&ctx->storage,
+                                                      ref_rel, &refs[k].pk);
+                    if (!old_row) continue;   /* already gone, see above */
 
                     Row updated_row = *old_row;   /* copy */
                     updated_row.cols[fk_col].is_null = 1;
 
-                    fk_rc = pm_update(ctx, ref_rel, rids[k], &updated_row);
+                    fk_rc = pm_update(ctx, ref_rel, updated_row.rid, &updated_row);
                     if (fk_rc != MYDB_OK) break;
                 }
             }
-            free(rids);
+            free(refs);
             if (fk_rc != MYDB_OK) { rc_i = fk_rc; break; }
         }
 
@@ -458,15 +468,22 @@ int pm_create_schema(PartitionCtx *ctx, const char *name)
     /* Allocate the persistent schema_id from the partition's durable
      * counter before either file is touched — schema_create and
      * cat_add_schema each stamp this same value into their own record. */
+    /* CREATE DATABASE runs as a transaction, like every statement, so it
+     * ends at pm_commit (where the WAL commit record will go). The catalog
+     * calls below (cat_alloc_schema_id, cat_add_schema) still write
+     * themselves; making them dirty-only comes with catalog-as-tables. */
+    int auto_txn = autocommit_begin(ctx);
+
     uint32_t schema_id;
     int rc = cat_alloc_schema_id(cat, &schema_id);
-    if (rc != MYDB_OK) return rc;
+    if (rc != MYDB_OK) { autocommit_end(ctx, auto_txn, rc); return rc; }
 
     SchemaFile sf;
     rc = schema_create(path, cat->header.partition_id, schema_id,
                        name, &sf);
     if (rc != MYDB_OK) {
         rmdir(dir);   /* best-effort cleanup if dir was newly created */
+        autocommit_end(ctx, auto_txn, rc);
         return rc;
     }
     schema_close(&sf);
@@ -475,8 +492,10 @@ int pm_create_schema(PartitionCtx *ctx, const char *name)
     if (rc != MYDB_OK) {
         unlink(path);
         rmdir(dir);
+        autocommit_end(ctx, auto_txn, rc);
         return rc;
     }
+    autocommit_end(ctx, auto_txn, MYDB_OK);
     return MYDB_OK;
 }
 
@@ -496,6 +515,12 @@ int pm_drop_schema(PartitionCtx *ctx, const char *name)
     if (cat_find_schema(cat, name) == NULL)
         return MYDB_ERR_NOT_FOUND;
 
+    /* DROP DATABASE runs as a transaction, like every statement: the
+     * quota credit below is only marked dirty and pm_commit writes it. A
+     * ROLLBACK of a DROP DATABASE is not handled yet (the files are
+     * deleted at once); with the WAL it is. */
+    int auto_txn = autocommit_begin(ctx);
+
     /* If the schema is cached in Cache 2, evict it now so we don't leave a
      * stale SchemaFile handle pointing at files we're about to delete. */
     pctx_evict_schema(ctx, name);
@@ -504,15 +529,21 @@ int pm_drop_schema(PartitionCtx *ctx, const char *name)
     char schema_dir[512], schema_file_path[512];
     int n = snprintf(schema_dir, sizeof(schema_dir), "%s/%s",
                      ctx->partition_path, name);
-    if (n < 0 || (size_t)n >= sizeof(schema_dir)) return MYDB_ERR;
+    if (n < 0 || (size_t)n >= sizeof(schema_dir)) {
+        autocommit_end(ctx, auto_txn, MYDB_ERR);
+        return MYDB_ERR;
+    }
     n = snprintf(schema_file_path, sizeof(schema_file_path),
                  "%s/__schema.mydb", schema_dir);
-    if (n < 0 || (size_t)n >= sizeof(schema_file_path)) return MYDB_ERR;
+    if (n < 0 || (size_t)n >= sizeof(schema_file_path)) {
+        autocommit_end(ctx, auto_txn, MYDB_ERR);
+        return MYDB_ERR;
+    }
 
     /* Open the schema file to enumerate relation files. */
     SchemaFile sf;
     int rc = schema_open(schema_file_path, &sf);
-    if (rc != MYDB_OK) return rc;
+    if (rc != MYDB_OK) { autocommit_end(ctx, auto_txn, rc); return rc; }
 
     /* Compute bytes used so we can credit them back to the quota. */
     uint64_t freed_bytes = schema_compute_size_bytes(&sf);
@@ -525,7 +556,8 @@ int pm_drop_schema(PartitionCtx *ctx, const char *name)
         if (!sf.relations[i].is_valid) continue;
 
         /* Close the table handle if open (storage_drop_table closes + unlinks). */
-        storage_drop_table(&ctx->storage, name, sf.relations[i].relation_name);
+        storage_drop_table(&ctx->storage, (int)sf.relations[i].table_id,
+                           name, sf.relations[i].relation_name);
     }
 
     schema_close(&sf);
@@ -542,16 +574,18 @@ int pm_drop_schema(PartitionCtx *ctx, const char *name)
     rmdir(schema_dir);
 
     /* Credit freed data pages back to the partition quota. Phase 4:
-     * cat_track_alloc no longer persists — mark PB[0] dirty and flush
-     * immediately (DDL has no autocommit wrapper to defer to). */
+     * cat_track_alloc no longer persists — mark PB[0] dirty. It used to
+     * be flushed right here (DDL had no autocommit wrapper to defer to);
+     * now the commit at the end writes it. */
     if (freed_bytes > 0) {
         cat_track_alloc(cat, -(int64_t)freed_bytes);
         pb_mark_catalog_dirty(ctx->schema_cache);
-        pb_flush_catalog_dirty(ctx->schema_cache);
     }
 
     /* Remove the schema slot from __catalog.mydb. */
-    return cat_remove_schema(cat, name);
+    rc = cat_remove_schema(cat, name);
+    autocommit_end(ctx, auto_txn, rc);
+    return rc;
 }
 
 /* ------------------------------------------------------------------ */
@@ -571,7 +605,8 @@ int pm_create_table(PartitionCtx *ctx, RelationDef *rel)
     if (schema_find_relation_stat(sf, rel->relation_name) != NULL)
         return MYDB_ERR_DUPLICATE;
 
-    /* Pre-check quota: clustered root + one root per secondary index. */
+    /* Pre-check quota: clustered root + one root per secondary index
+     * (page 0 is not charged). */
     uint32_t need_pages = 1u + rel->num_secondary_indexes;
     if (quota_headroom(ctx, need_pages) != MYDB_OK) return MYDB_ERR_FULL;
 
@@ -588,10 +623,19 @@ int pm_create_table(PartitionCtx *ctx, RelationDef *rel)
     int rc = cat_alloc_table_id(cat, &rel->table_id);
     if (rc != MYDB_OK) return rc;
 
-    /* Create the relation file and allocate its B+ tree root pages.
-     * storage_create_table fills in rel->root_page_no. */
+    /* CREATE TABLE runs as a transaction, like DML: the root pages, the
+     * schema's page 0 and the catalog are only marked dirty below, and
+     * autocommit_end's pm_commit writes them, data pages first. Inside an
+     * explicit BEGIN the user's COMMIT does it. A ROLLBACK of a CREATE
+     * TABLE is not handled yet (the definition is already on disk, see
+     * schema_add_relation); with the WAL it removes the file. */
+    int auto_txn = autocommit_begin(ctx);
+
+    /* Create the relation file and its empty root pages. storage_create_table
+     * fills in rel->root_page_no and the secondary roots; the roots stay
+     * dirty in the buffer pool for the commit. */
     rc = storage_create_table(&ctx->storage, rel);
-    if (rc != MYDB_OK) return rc;
+    if (rc != MYDB_OK) { autocommit_end(ctx, auto_txn, rc); return rc; }
 
     /* Persist the relation in the active schema (writes the def page to
      * disk and registers the directory entry — Phase 2: schema_file.c no
@@ -600,39 +644,35 @@ int pm_create_table(PartitionCtx *ctx, RelationDef *rel)
      * subsequent mutations (auto_incr_counter, etc.) flow through
      * schema_flush_relation. */
     rc = schema_add_relation(sf, rel);
-    if (rc != MYDB_OK) return rc;
+    if (rc != MYDB_OK) { autocommit_end(ctx, auto_txn, rc); return rc; }
 
     /* schema_add_relation already sets tree_height = 1 for the new
-     * relation.  Bump num_pages for the root pages just allocated. */
-    schema_bump_relation_pages(sf, rel->relation_name, (int32_t)need_pages);
+     * relation. Charge the root pages just allocated: num_pages and the
+     * partition quota (used_bytes). The file had page 0 only before the
+     * roots, and page 0 is not charged, so the growth is counted from 1.
+     * Phase 4: cat_track_alloc no longer persists — reconcile_growth marks
+     * PB[0] dirty, and the commit below writes it. */
+    reconcile_growth(ctx, rel, 1);
 
-    /* Phase 3: schema_bump_relation_pages no longer persists itself. This
-     * DDL path (unlike DML) has no autocommit wrapper to flush it later,
-     * so flush immediately — matches schema_add_relation's own immediacy
-     * a few lines above, keeping CREATE TABLE fully durable by the time
-     * this function returns, same as before Phase 3. */
+    /* Phase 3: page 0 of __schema.mydb does not persist itself. It used
+     * to be flushed right here, because this DDL path had no autocommit
+     * wrapper; now it is only marked dirty and the commit writes it,
+     * after the root pages. */
     {
         PBOuterSlot *outer = pctx_active_outer_slot(ctx);
-        if (outer) { pb_mark_page0_dirty(outer); pb_flush_slot_dirty(outer); }
-    }
-
-    /* Credit the allocated pages to the partition quota. Phase 4:
-     * cat_track_alloc no longer persists — mark PB[0] dirty; flushed
-     * below alongside num_relations, in one save. */
-    if (cat) {
-        cat_track_alloc(cat, (int64_t)need_pages * PAGE_SIZE);
-        pb_mark_catalog_dirty(ctx->schema_cache);
+        if (outer) pb_mark_page0_dirty(outer);
     }
 
     /* Keep the partition catalog's SchemaEntry.num_relations in sync so
-     * DESCRIBE PARTITION shows the correct table count. This DDL path has
-     * no autocommit wrapper, so flush immediately — one save covers both
-     * the quota credit above and num_relations here. */
+     * DESCRIBE PARTITION shows the correct table count. Marked dirty only;
+     * the commit writes it with the quota charge above, in one save. */
     if (cat) {
         SchemaEntry *se = cat_find_schema(cat, pctx_active_schema_name(ctx));
         if (se) se->num_relations++;
-        pb_flush_catalog_dirty(ctx->schema_cache);
+        pb_mark_catalog_dirty(ctx->schema_cache);
     }
+
+    autocommit_end(ctx, auto_txn, MYDB_OK);
 
     return MYDB_OK;
 }
@@ -645,11 +685,17 @@ int pm_drop_table(PartitionCtx *ctx, RelationDef *rel)
     SchemaFile *sf = pctx_active_schema(ctx);
     if (!sf) return MYDB_ERR_PERM;
 
+    /* DROP TABLE runs as a transaction, like every statement: the catalog
+     * changes below are only marked dirty and pm_commit writes them. A
+     * ROLLBACK of a DROP TABLE is not handled yet (the file is deleted and
+     * the definition removed at once); with the WAL it is. */
+    int auto_txn = autocommit_begin(ctx);
+
     /* Reclaim the partition quota for the file's pages before deleting.
      * Also snapshot page_no now — schema_remove_relation clears this
      * directory entry, and the page_no is needed afterward to invalidate
      * any cached inner frame for it (see below). Phase 4: cat_track_alloc
-     * no longer persists — mark PB[0] dirty; flushed below alongside
+     * no longer persists — mark PB[0] dirty; the commit writes it with
      * num_relations, in one save. */
     Catalog *cat = pctx_catalog(ctx);
     RelationEntry *e = schema_find_relation_stat(sf, rel->relation_name);
@@ -659,12 +705,12 @@ int pm_drop_table(PartitionCtx *ctx, RelationDef *rel)
     }
     uint8_t dropped_page_no = e ? e->page_no : 0;
 
-    int rc = storage_drop_table(&ctx->storage, sf->header.schema_name,
-                                rel->relation_name);
-    if (rc != MYDB_OK) return rc;
+    int rc = storage_drop_table(&ctx->storage, (int)rel->table_id,
+                                sf->header.schema_name, rel->relation_name);
+    if (rc != MYDB_OK) { autocommit_end(ctx, auto_txn, rc); return rc; }
 
     rc = schema_remove_relation(sf, rel->relation_name);
-    if (rc != MYDB_OK) return rc;
+    if (rc != MYDB_OK) { autocommit_end(ctx, auto_txn, rc); return rc; }
 
     /* schema_remove_relation frees dropped_page_no for reuse by a future
      * unrelated CREATE TABLE. Without invalidating it here, a cached
@@ -677,14 +723,15 @@ int pm_drop_table(PartitionCtx *ctx, RelationDef *rel)
     }
 
     /* Keep the partition catalog's SchemaEntry.num_relations in sync.
-     * This DDL path has no autocommit wrapper, so flush immediately —
-     * one save covers both the quota reclaim above and num_relations here. */
+     * Marked dirty only; the commit writes it — one save covers both the
+     * quota reclaim above and num_relations here. */
     if (cat) {
         SchemaEntry *se = cat_find_schema(cat, pctx_active_schema_name(ctx));
         if (se && se->num_relations > 0) se->num_relations--;
-        pb_flush_catalog_dirty(ctx->schema_cache);
+        pb_mark_catalog_dirty(ctx->schema_cache);
     }
 
+    autocommit_end(ctx, auto_txn, MYDB_OK);
     return MYDB_OK;
 }
 
@@ -702,36 +749,50 @@ int pm_add_index(PartitionCtx *ctx, RelationDef *rel, int col_idx)
     if (!r) return MYDB_ERR_NOT_FOUND;
 
     int rc;
+    /* A rough guard, like DML_QUOTA_HEADROOM_PAGES: how many pages the
+     * backfill takes is only known after it runs. */
     if (quota_headroom(ctx, 1) != MYDB_OK) { rc = MYDB_ERR_FULL; goto done; }
+
+    /* CREATE INDEX runs as a transaction, like every statement: the index
+     * pages (root + backfill) stay dirty in the buffer pool, the
+     * RelationDef, Page 0 and the catalog are only marked dirty, and
+     * pm_commit writes them all, data pages first. */
+    int auto_txn = autocommit_begin(ctx);
+
+    uint32_t pages_before = storage_table_page_count(&ctx->storage, r);
 
     /* Allocate root page, wire up BTree handle, and backfill all existing
      * rows into the new secondary index.  storage_add_index mutates r
      * in-place (sets secondary_root_page_no, increments num_secondary_indexes). */
     rc = storage_add_index(&ctx->storage, r, col_idx);
-    if (rc != MYDB_OK) goto done;
 
-    /* Mark the updated RelationDef and Page 0 dirty, then flush
-     * immediately — this DDL path (unlike DML) has no autocommit
-     * wrapper to flush it later. Persisting before backfill (same
-     * ordering as before Phase 3) means a crash after a partial backfill
-     * still leaves the index visible and rebuildable. */
-    {
-        PBOuterSlot *outer = pctx_active_outer_slot(ctx);
-        if (outer) pb_mark_relation_dirty(outer, r);
-        schema_bump_relation_pages(sf, r->relation_name, 1);
-        if (outer) { pb_mark_page0_dirty(outer); pb_flush_slot_dirty(outer); }
-    }
-    /* Phase 4: cat_track_alloc no longer persists — mark PB[0] dirty and
-     * flush immediately, same "no autocommit wrapper" reasoning as the
-     * schema-side flush just above. */
+    /* storage_add_index registers the index in r only after the backfill
+     * succeeded, so a failed CREATE INDEX leaves r unchanged and there is
+     * nothing to mark (review finding 8). */
+    if (rc != MYDB_OK) { autocommit_end(ctx, auto_txn, rc); goto done; }
+    PBOuterSlot *outer = pctx_active_outer_slot(ctx);
+    if (outer) pb_mark_relation_dirty(outer, r);
+
+    /* Charge the pages the root and the backfill really took, not a fixed
+     * 1 page (review finding 4): bumps num_pages and used_bytes and marks
+     * Page 0 and the catalog dirty; the commit below writes them. */
+    reconcile_growth(ctx, r, pages_before);
+
+    /* The updated RelationDef (marked above) and Page 0 are dirty. They
+     * used to be flushed right here, because this DDL path had no
+     * autocommit wrapper — but the index pages were not, so the saved
+     * definition could point at a root that was still zeros on disk.
+     * Now the commit writes the index pages first, then these. */
+    if (outer) pb_mark_page0_dirty(outer);
+
+    /* Phase 4: cat_track_alloc no longer persists — reconcile_growth above
+     * marked PB[0] dirty; the commit writes it, same as the schema side. */
     {
         Catalog *cat = pctx_catalog(ctx);
-        if (cat) {
-            cat_track_alloc(cat, (int64_t)PAGE_SIZE);
-            pb_mark_catalog_dirty(ctx->schema_cache);
-            pb_flush_catalog_dirty(ctx->schema_cache);
-        }
+        if (cat) pb_mark_catalog_dirty(ctx->schema_cache);
     }
+
+    autocommit_end(ctx, auto_txn, MYDB_OK);
     rc = MYDB_OK;
 
 done:
@@ -863,31 +924,23 @@ int pm_insert(PartitionCtx *ctx, RelationDef *rel, Row *row)
         }
     }
 
-    uint32_t pages_before = storage_table_page_count(&ctx->storage,
-                                                       r->owner_schema,
-                                                       r->relation_name);
+    uint32_t pages_before = storage_table_page_count(&ctx->storage, r);
 
-    /* Snapshot root pages so we can tell, after the insert, whether any
-     * B+ tree (clustered or secondary) split its root — that's the only
-     * case the in-memory RelationDef diverges from what's on disk. */
-    uint32_t root_before = r->root_page_no;
-    uint32_t sec_root_before[MAX_SECONDARY_IDX];
-    memcpy(sec_root_before, r->secondary_root_page_no, sizeof(sec_root_before));
+    /* No root snapshot: the root pages used to be snapshotted here to see
+     * whether a B+ tree split its root, the case where the in-memory
+     * RelationDef diverged from disk. A root split now keeps the root's
+     * page number (btree_insert), so the roots never change. */
 
     RID rid;
     rc = storage_insert(&ctx->storage, r, row,
                         trx_current_id(&ctx->txn_mgr), &rid);
     if (rc != MYDB_OK) {
-        reconcile_growth(ctx, rel->relation_name, pages_before);
+        reconcile_growth(ctx, r, pages_before);
         autocommit_end(ctx, auto_txn, rc);
         goto done;
     }
 
-    reconcile_growth(ctx, rel->relation_name, pages_before);
-
-    int root_changed = (r->root_page_no != root_before);
-    for (int i = 0; i < r->num_secondary_indexes && !root_changed; i++)
-        root_changed = (r->secondary_root_page_no[i] != sec_root_before[i]);
+    reconcile_growth(ctx, r, pages_before);
 
     {
         SchemaFile *sf = pctx_active_schema(ctx);
@@ -899,7 +952,7 @@ int pm_insert(PartitionCtx *ctx, RelationDef *rel, Row *row)
             PBOuterSlot *outer = pctx_active_outer_slot(ctx);
             if (outer) {
                 pb_mark_page0_dirty(outer);
-                if (r->columns[pk].is_auto_increment || root_changed)
+                if (r->columns[pk].is_auto_increment)
                     pb_mark_relation_dirty(outer, r);
             }
         }
@@ -917,9 +970,9 @@ done:
 /*  DML — DELETE                                                        */
 /* ------------------------------------------------------------------ */
 
-int pm_delete(PartitionCtx *ctx, RelationDef *rel, RID rid)
+int pm_delete(PartitionCtx *ctx, RelationDef *rel, Value *pk, RID rid)
 {
-    if (!ctx || !rel) return MYDB_ERR;
+    if (!ctx || !rel || !pk) return MYDB_ERR;
 
     /* Phase 2: genuine pin, held for the whole function, released once at
      * the single exit point below. */
@@ -929,14 +982,10 @@ int pm_delete(PartitionCtx *ctx, RelationDef *rel, RID rid)
     int auto_txn = autocommit_begin(ctx);
     int rc;
 
-    /* Read the row to get its PK for FK referential integrity checks. */
-    Row *old_row = storage_get_by_rid(&ctx->storage, r, rid);
-    if (!old_row) {
-        autocommit_end(ctx, auto_txn, MYDB_ERR);
-        rc = MYDB_ERR;
-        goto done;
-    }
-    Value pk_val = old_row->cols[r->pk_col_idx];
+    /* Own copy of the PK: the caller's pk often points into a Row that
+     * storage reuses (storage_get_by_pk's static Row), and the FK work
+     * below makes more storage calls. */
+    Value pk_val = *pk;
 
     /* FK referential integrity — apply ON DELETE action (RESTRICT / CASCADE
      * / SET_NULL) for every FK that references this row. */
@@ -949,7 +998,10 @@ int pm_delete(PartitionCtx *ctx, RelationDef *rel, RID rid)
         }
     }
 
-    rc = storage_delete(&ctx->storage, r, rid);
+    /* Runs after the FK work on purpose: a cascade into this same table
+     * can move this row's slot. storage_delete checks the rid and
+     * searches by PK if the slot moved. */
+    rc = storage_delete(&ctx->storage, r, &pk_val, rid);
 
     if (rc == MYDB_OK) {
         SchemaFile *sf = pctx_active_schema(ctx);
@@ -1030,34 +1082,22 @@ int pm_update(PartitionCtx *ctx, RelationDef *rel, RID rid, Row *new_row)
         }
     }
 
-    uint32_t pages_before = storage_table_page_count(&ctx->storage,
-                                                       r->owner_schema,
-                                                       r->relation_name);
+    uint32_t pages_before = storage_table_page_count(&ctx->storage, r);
 
-    /* Snapshot root pages so we can tell, after the update, whether the
-     * delete-old + insert-new reshuffle split any B+ tree's root — that's
-     * the only case the in-memory RelationDef diverges from what's on disk. */
-    uint32_t root_before = r->root_page_no;
-    uint32_t sec_root_before[MAX_SECONDARY_IDX];
-    memcpy(sec_root_before, r->secondary_root_page_no, sizeof(sec_root_before));
+    /* No root snapshot: it used to tell, after the update, whether the
+     * delete-old + insert-new reshuffle split any B+ tree's root — the
+     * only case the in-memory RelationDef diverged from disk. A root
+     * split now keeps the root's page number (btree_insert), so the
+     * RelationDef does not change here. */
 
     rc = storage_update(&ctx->storage, r, rid, new_row,
                         trx_current_id(&ctx->txn_mgr));
 
-    reconcile_growth(ctx, rel->relation_name, pages_before);
+    reconcile_growth(ctx, r, pages_before);
 
-    if (rc == MYDB_OK) {
-        int root_changed = (r->root_page_no != root_before);
-        for (int i = 0; i < r->num_secondary_indexes && !root_changed; i++)
-            root_changed = (r->secondary_root_page_no[i] != sec_root_before[i]);
-
-        if (root_changed) {
-            /* Phase 3: no longer persists itself — mark dirty; autocommit_end's
-             * pm_commit (below) flushes it. */
-            PBOuterSlot *outer = pctx_active_outer_slot(ctx);
-            if (outer) pb_mark_relation_dirty(outer, r);
-        }
-    }
+    /* Phase 3: a changed root used to be marked dirty here for
+     * autocommit_end's pm_commit (below) to flush. Roots no longer change,
+     * so the RelationDef is not marked dirty by an update. */
 
     autocommit_end(ctx, auto_txn, rc);
 

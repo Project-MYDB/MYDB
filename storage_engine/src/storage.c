@@ -1,6 +1,7 @@
 #include "storage.h"
 #include "page.h"
 
+#include <assert.h>
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,12 +20,13 @@
  * struct Cursor MUST be the first member so the cast is valid.
  */
 typedef struct {
-    Cursor       btree_cur;     /* must be first */
-    OpenTable   *ot;
-    RelationDef *rel;
-    Row          current_row;
-    uint8_t      rec_buf[PAGE_SIZE];
-    int          sec_idx;       /* -1 = clustered scan; >=0 = secondary index scan */
+    Cursor         btree_cur;     /* must be first */
+    StorageEngine *se;            /* index scan: cursor_next calls storage_get_by_pk(se, ...) */
+    OpenTable     *ot;
+    RelationDef   *rel;
+    Row            current_row;
+    uint8_t        rec_buf[PAGE_SIZE];
+    int            sec_idx;       /* -1 = clustered scan; >=0 = secondary index scan */
 } StorageScan;
 
 /*
@@ -67,19 +69,38 @@ static int build_path(StorageEngine *se, char *out, size_t outlen,
     return (n < 0 || (size_t)n >= outlen) ? MYDB_ERR : MYDB_OK;
 }
 
-/* Find an already-open table by (schema_name, relation name); NULL if not
- * open.  Both must match — two schemas may hold same-named tables. */
-static OpenTable *find_open(StorageEngine *se,
-                            const char *schema_name, const char *name)
+/* Find an already-open table by table_id; NULL if not open. It used to
+ * be found by (schema_name, relation name), both had to match since two
+ * schemas may hold same-named tables; a table_id is unique across the
+ * partition's schemas, so it alone is enough. */
+static OpenTable *find_open(StorageEngine *se, int table_id)
 {
-    if (!schema_name) return NULL;
     for (int i = 0; i < MAX_TABLES; i++) {
-        if (se->open_tables[i].is_open &&
-            strcmp(se->open_tables[i].name, name) == 0 &&
-            strcmp(se->open_tables[i].schema_name, schema_name) == 0)
-            return &se->open_tables[i];
+        if (se->open.entries[i].is_open &&
+            se->open.entries[i].id == table_id)
+            return &se->open.entries[i];
     }
     return NULL;
+}
+
+/* The table's file (its DiskManager) from the files hash; NULL if the
+ * table has none yet. */
+static DiskManager *table_file(StorageEngine *se, int table_id)
+{
+    return (DiskManager *)mydb_hash_table_find_ptr(&se->open.files, table_id, 0);
+}
+
+/* Close the table's file and forget it: remove it from the files hash,
+ * then close and free the DiskManager. The table must have no frames in
+ * the buffer pool any more (the caller evicts them first). */
+static void forget_file(StorageEngine *se, int table_id)
+{
+    DiskManager *dm = table_file(se, table_id);
+    if (!dm) return;
+    mydb_hash_table_remove(&se->open.files, table_id, 0);
+    disk_close(dm);
+    free(dm);
+    se->open.num_files--;
 }
 
 /* Open a relation lazily: load DiskManager + BTree handles.
@@ -87,65 +108,97 @@ static OpenTable *find_open(StorageEngine *se,
  * v3: rel is passed directly from the caller (partition_manager has
  * already resolved it from the active SchemaFile).  No TransactionManager
  * registration here — transaction lifecycle is partition_manager's
- * responsibility. */
+ * responsibility.
+ *
+ * The DiskManager goes into the files hash (if it is not there already),
+ * not into the entry: the entry holds only the trees. */
+static int close_table(StorageEngine *se, OpenTable *ot);
+
 static OpenTable *open_table(StorageEngine *se, const RelationDef *rel)
 {
-    OpenTable *ot = find_open(se, rel->owner_schema, rel->relation_name);
-    if (ot) return ot;
+    OpenTable *ot = find_open(se, (int)rel->table_id);
+    if (ot) {
+        mydb_lru_list_move_to_front(&se->open.lru, (int)(ot - se->open.entries));
+        return ot;
+    }
 
     int slot = -1;
     for (int i = 0; i < MAX_TABLES; i++) {
-        if (!se->open_tables[i].is_open) { slot = i; break; }
+        if (!se->open.entries[i].is_open) { slot = i; break; }
     }
-    if (slot < 0) return NULL;
 
-    ot = &se->open_tables[slot];
+    /* No free entry: close the least recently used table that has no
+     * open cursor. Its pages stay in the buffer pool. If every table has
+     * a cursor open, nothing can be closed. */
+    if (slot < 0) {
+        for (int i = se->open.lru.tail; i != MYDB_LRU_LIST_NONE;
+             i = se->open.lru.prev[i]) {
+            if (se->open.entries[i].n_cursors == 0) { slot = i; break; }
+        }
+        if (slot < 0) return NULL;
+        close_table(se, &se->open.entries[slot]);
+    }
+
+    /* The file: open it and add it to the files hash, unless it is there
+     * already. The hash must stay at most half full, so past
+     * OPEN_TABLE_MAX_FILES files no other table can be opened (freeing
+     * the files of closed tables comes later). */
+    if (!table_file(se, (int)rel->table_id)) {
+        if (se->open.num_files >= OPEN_TABLE_MAX_FILES) return NULL;
+
+        char path[512];
+        if (build_path(se, path, sizeof(path),
+                       rel->owner_schema, rel->relation_name) != MYDB_OK)
+            return NULL;
+
+        DiskManager *dm = malloc(sizeof(DiskManager));
+        if (!dm) return NULL;
+        if (disk_open(dm, path) != MYDB_OK) { free(dm); return NULL; }
+        mydb_hash_table_add_ptr(&se->open.files, (int)rel->table_id, 0, dm);
+        se->open.num_files++;
+    }
+
+    ot = &se->open.entries[slot];
     memset(ot, 0, sizeof(OpenTable));
 
-    char path[512];
-    if (build_path(se, path, sizeof(path),
-                   rel->owner_schema, rel->relation_name) != MYDB_OK)
-        return NULL;
-
-    if (disk_open(&ot->dm, path) != MYDB_OK) return NULL;
-
-    strncpy(ot->name, rel->relation_name, MAX_TABLE_NAME - 1);
-    strncpy(ot->schema_name, rel->owner_schema, sizeof(ot->schema_name) - 1);
     /* Persistent identity, stamped once at CREATE TABLE (storage_create_table)
      * and carried in rel->table_id ever since — NOT minted here. Using the
      * schema-supplied value (rather than a fresh se->next_table_id++) keeps
      * the id stable across close/reopen within a run, which a runtime
      * counter reset on every open could not guarantee. */
-    ot->id = rel->table_id;
+    ot->id = (int)rel->table_id;
 
     /* clustered B+ tree */
-    btree_init(&ot->clustered, &se->bp, &ot->dm, ot->id,
-               rel->root_page_no,
-               rel->columns[rel->pk_col_idx].type, 0);
+    DataType pk_type = rel->columns[rel->pk_col_idx].type;
+    btree_init(&ot->clustered, &se->bp, ot->id,
+               rel->root_page_no, pk_type, pk_type, 0);
 
     /* secondary B+ trees — unique cols use is_secondary=1 (rejects duplicates),
      * non-unique (INDEXED) cols use is_secondary=2 (allows duplicates). */
     for (int i = 0; i < rel->num_secondary_indexes; i++) {
         int     ci     = rel->secondary_col_idx[i];
         uint8_t is_sec = rel->columns[ci].is_unique ? 1 : 2;
-        btree_init(&ot->secondary[i], &se->bp, &ot->dm, ot->id,
+        btree_init(&ot->secondary[i], &se->bp, ot->id,
                    rel->secondary_root_page_no[i],
-                   rel->columns[ci].type, is_sec);
+                   rel->columns[ci].type, pk_type, is_sec);
     }
 
     ot->is_open = 1;
-    se->num_open++;
+    se->open.num_open++;
+    mydb_lru_list_push_front(&se->open.lru, slot);
     return ot;
 }
 
+/* Close an open table: free the entry. Its pages stay in the buffer pool
+ * and its file stays open in the files hash, so the pool can still write
+ * them (review finding 6: nothing is flushed or dropped here). DROP TABLE
+ * evicts the pages and forget_file closes the file. */
 static int close_table(StorageEngine *se, OpenTable *ot)
 {
     if (!ot || !ot->is_open) return MYDB_OK;
-    bp_flush_table(&se->bp, ot->id);
-    bp_evict_table(&se->bp, ot->id);
-    disk_close(&ot->dm);
+    mydb_lru_list_remove(&se->open.lru, (int)(ot - se->open.entries));
     ot->is_open = 0;
-    se->num_open--;
+    se->open.num_open--;
     return MYDB_OK;
 }
 
@@ -181,6 +234,9 @@ static void write_col(const Value *v, const ColumnDef *col, uint8_t *out)
             if (len > col->max_len) len = col->max_len;
             memcpy(out, &len, 2);
             memcpy(out + 2, v->v.varchar_val.data, len);
+            /* The column is 2 + max_len bytes wide; zero the rest, so no
+             * leftover memory goes to disk (review finding 9). */
+            memset(out + 2 + len, 0, col->max_len - len);
             break;
         }
         case TYPE_ENUM:   out[0] = v->v.enum_val;  break;
@@ -292,21 +348,37 @@ static uint16_t build_clustered_record(const RelationDef *r, const Row *row,
 
 /* ------------------------------------------------------------------ */
 /*  Secondary index record                                              */
-/*  Format: [klen:2BE][key_bytes][page_no:4LE][slot_no:2LE]            */
+/*  Format: [klen:2BE][key_bytes][pk_bytes]   klen covers both          */
+/*                                                                      */
+/*  The entry holds the row's primary key, not its RID (T-033). A RID  */
+/*  (page, slot) goes stale when slots shift on insert/delete, on a    */
+/*  leaf split and on update; the PK does not. A lookup reads the PK   */
+/*  and searches the clustered tree for it (as InnoDB does).           */
+/*  The tree orders entries by (key, PK), so rows sharing a value in a */
+/*  non-unique index have different entries (T-036, see btree.h).     */
 /* ------------------------------------------------------------------ */
 
-static uint16_t build_secondary_record(const Value *key, RID rid, uint8_t *out)
-{
-    uint8_t  key_buf[MAX_VARCHAR_LEN + 2];
-    uint16_t klen = btree_key_encode(key, key_buf);
+/* largest entry: VARCHAR key + VARCHAR PK, each encoded as 2 + 150 B */
+#define SEC_REC_MAX  (2 + BTREE_MAX_KEY)
 
-    uint16_t off = 0;
-    out[off++] = (uint8_t)(klen >> 8);
-    out[off++] = (uint8_t)(klen & 0xFF);
-    memcpy(out + off, key_buf, klen);  off += klen;
-    memcpy(out + off, &rid.page_no, 4);  off += 4;
-    memcpy(out + off, &rid.slot_no, 2);  off += 2;
-    return off;
+static uint16_t build_secondary_record(const Value *key, const Value *pk,
+                                       uint8_t *out)
+{
+    uint16_t klen = btree_key_encode(key, out + 2);
+    klen = (uint16_t)(klen + btree_key_encode(pk, out + 2 + klen));
+    out[0] = (uint8_t)(klen >> 8);
+    out[1] = (uint8_t)(klen & 0xFF);
+    return (uint16_t)(2 + klen);
+}
+
+/* Read the PK out of a secondary entry built above: it follows the
+ * column key, whose length comes from the column type. */
+static void secondary_record_get_pk(const uint8_t *srec, DataType key_type,
+                                    DataType pk_type, Value *out_pk)
+{
+    uint16_t klen = ((uint16_t)srec[0] << 8) | srec[1];
+    uint16_t col  = btree_key_field_len(srec + 2, key_type);
+    btree_key_decode(srec + 2 + col, (uint16_t)(klen - col), pk_type, out_pk);
 }
 
 /* Compare two Values of the same type via their encoded key form. */
@@ -331,11 +403,38 @@ static void record_get_pk(const uint8_t *rec, DataType pk_type, Value *out_pk)
 int storage_init(StorageEngine *se)
 {
     if (!se) return MYDB_ERR;
-    if (se->initialized) return MYDB_OK;
+    /* No "already initialised" check here: on fresh malloc'd memory
+     * se->initialized is garbage, and a non-zero value made this return
+     * without initialising anything (T-019). Callers call this once, or
+     * call storage_shutdown before calling it again (bp_init allocates
+     * the LRU list and page hash, storage_shutdown frees them). */
 
-    memset(se, 0, sizeof(*se));
+    /*
+     * Zero every field except the buffer pool. A memset over the whole
+     * StorageEngine would also zero the pool's page bytes (64 MB), so an
+     * idle partition would use its full pool in RAM. bp_init() clears the
+     * part of the pool that needs clearing (T-015), and allocates its LRU
+     * list and page hash.
+     */
+    memset(se->partition_path, 0, sizeof(se->partition_path));
+    memset(se->open.entries,   0, sizeof(se->open.entries));
+    se->open.num_open   = 0;
+    se->open.num_files  = 0;
+    se->initialized     = 0;
 
-    bp_init(&se->bp);
+    if (mydb_lru_list_init(&se->open.lru, MAX_TABLES) != MYDB_OK)
+        return MYDB_ERR;
+
+    /* The files hash first: the pool finds every table's file in it. */
+    if (mydb_hash_table_init(&se->open.files, OPEN_TABLE_FILES_BITS) != MYDB_OK) {
+        mydb_lru_list_destroy(&se->open.lru);
+        return MYDB_ERR;
+    }
+    if (bp_init(&se->bp, &se->open.files) != MYDB_OK) {
+        mydb_hash_table_destroy(&se->open.files);
+        mydb_lru_list_destroy(&se->open.lru);
+        return MYDB_ERR;
+    }
 
     se->initialized = 1;
     return MYDB_OK;
@@ -345,13 +444,37 @@ int storage_shutdown(StorageEngine *se)
 {
     if (!se || !se->initialized) return MYDB_OK;
 
-    for (int i = 0; i < MAX_TABLES; i++) {
-        if (se->open_tables[i].is_open)
-            close_table(se, &se->open_tables[i]);
-    }
+    /* Write every dirty page, of open and closed tables alike. On an
+     * error the rest is still freed and the error returned (review
+     * finding 6): the caller is closing the partition. */
+    int rc = bp_flush_dirty_all(&se->bp);
 
+    for (int i = 0; i < MAX_TABLES; i++) {
+        if (se->open.entries[i].is_open)
+            close_table(se, &se->open.entries[i]);
+    }
+    mydb_lru_list_destroy(&se->open.lru);
+
+    /* Every table is flushed and closed; free the LRU list and page hash.
+     * The engine must not be used after this. storage_flush_all_dirty
+     * (which pctx_close reaches through pb_flush_all after this) sees
+     * initialized == 0 and does nothing. */
+    bp_destroy(&se->bp);
+
+    /* Then close and free every file. The pool has no frames left, so
+     * nothing needs a file any more; the slots are walked directly since
+     * the whole hash is destroyed right after. */
+    MydbHashTable *files = &se->open.files;
+    for (uint32_t i = 0; i <= files->mask; i++) {
+        if (files->slots[i].id == MYDB_HASH_TABLE_EMPTY_ID) continue;
+        DiskManager *dm = (DiskManager *)files->slots[i].value.ptr;
+        disk_close(dm);
+        free(dm);
+    }
+    se->open.num_files = 0;
+    mydb_hash_table_destroy(files);
     se->initialized = 0;
-    return MYDB_OK;
+    return rc;
 }
 
 int storage_flush_all_dirty(StorageEngine *se)
@@ -362,13 +485,15 @@ int storage_flush_all_dirty(StorageEngine *se)
 
 /* Evict all pages from the buffer pool without flushing.
  * Used by partition_manager on ROLLBACK to discard in-memory dirty
- * changes — the disk retains the pre-transaction data. */
+ * changes — the disk retains the pre-transaction data.
+ * Only the pages of open tables: a closed table's dirty pages survive
+ * ROLLBACK (review finding 5). The WAL replaces this path. */
 int storage_evict_all(StorageEngine *se)
 {
     if (!se || !se->initialized) return MYDB_OK;
     for (int i = 0; i < MAX_TABLES; i++) {
-        if (se->open_tables[i].is_open)
-            bp_evict_table(&se->bp, se->open_tables[i].id);
+        if (se->open.entries[i].is_open)
+            bp_evict_table(&se->bp, se->open.entries[i].id);
     }
     return MYDB_OK;
 }
@@ -393,23 +518,46 @@ void storage_set_context(StorageEngine *se,
 /* ------------------------------------------------------------------ */
 
 /*
- * Create a new relation file and allocate its B+ tree root page(s).
- * Fills in rel->root_page_no and rel->secondary_root_page_no[].
+ * Create a new relation file: page 0 (the file header), then one empty
+ * root page per B+ tree (the clustered tree and each UNIQUE index). An
+ * empty tree is a root leaf with no user records (page_init: header,
+ * infimum, supremum), so the root exists before any row does. A root is
+ * made once, here, and never moves afterwards, so its page number in rel
+ * is final.
+ *
+ * The roots are made through the buffer pool under the table's real id
+ * and left dirty: the commit that ends the CREATE TABLE writes them
+ * (pm_create_table runs as a transaction), the same as any other page.
+ * Nothing is flushed here.
+ *
+ * Earlier this allocated every root here and loaded it into the buffer
+ * pool under a temporary table id 0, from the first version when a table
+ * only got its id when it was opened, then flushed and evicted id 0 at
+ * once. The id is now assigned before this call (pm_create_table,
+ * cat_alloc_table_id), so the temporary id is gone.
+ *
+ * Sets rel->root_page_no and rel->secondary_root_page_no[].
  *
  * v3: no quota checking and no SchemaFile/Catalog side-effects here.
  * partition_manager is responsible for:
- *   - Checking quota headroom before calling.
+ *   - Checking quota headroom before calling (one page per root).
  *   - Calling schema_add_relation() after this returns.
- *   - Updating cat_track_alloc() with (pages_allocated * PAGE_SIZE).
+ *   - Charging the root pages to the quota (reconcile_growth); page 0 is
+ *     not charged.
  *
- * Pre-check quota: clustered root + one root per secondary index.
+ * Page 0 is still written directly here (disk_create / disk_write_header),
+ * not through the buffer pool. It moves into the buffer pool, as a normal
+ * page, with the common page header.
  */
 int storage_create_table(StorageEngine *se, RelationDef *rel)
 {
     if (!se || !se->initialized || !rel) return MYDB_ERR;
     if (rel->owner_schema[0] == '\0') return MYDB_ERR_PERM;
 
+    /* No root yet: open_table below sets up the trees from these. */
     rel->root_page_no = INVALID_PAGE;
+    for (int i = 0; i < rel->num_secondary_indexes; i++)
+        rel->secondary_root_page_no[i] = INVALID_PAGE;
 
     char path[512];
     if (build_path(se, path, sizeof(path),
@@ -424,62 +572,71 @@ int storage_create_table(StorageEngine *se, RelationDef *rel)
      * and already stamped on rel before this call — stash it in the file's
      * own header too, so an orphaned .mydb file can self-identify. */
     FileHeader fh;
-    disk_read_header(&dm, &fh);
-    fh.table_id = rel->table_id;
-    if (rel->columns[rel->pk_col_idx].is_auto_increment)
-        fh.flags |= FILEHDR_FLAG_AUTO_INCREMENT;
-    disk_write_header(&dm, &fh);
-
-    /* Allocate the clustered root page via disk_alloc_page (raw allocator,
-     * no quota tracking — partition_manager tracks the quota delta).
-     * bp_fetch_page brings the new page into a frame so we can initialise it. */
-    uint32_t root_pno;
-    int rc = disk_alloc_page(&dm, &root_pno);
-    if (rc != MYDB_OK) { disk_close(&dm); return rc; }
-
-    uint8_t *root_page = bp_fetch_page(&se->bp, &dm, 0 /*temp id*/, root_pno);
-    if (!root_page) { disk_close(&dm); return MYDB_ERR; }
-    page_init(root_page, root_pno, PAGE_TYPE_DATA);
-    bp_unpin_page(&se->bp, 0, root_pno, 1);
-    bp_flush_table(&se->bp, 0);
-    bp_evict_table(&se->bp, 0);
-
-    rel->root_page_no = root_pno;
-
-    /* Same pattern for each secondary index root. */
-    for (int i = 0; i < rel->num_secondary_indexes; i++) {
-        uint32_t sec_pno;
-        rc = disk_alloc_page(&dm, &sec_pno);
-        if (rc != MYDB_OK) { disk_close(&dm); return rc; }
-
-        uint8_t *sp = bp_fetch_page(&se->bp, &dm, 0, sec_pno);
-        if (!sp) { disk_close(&dm); return MYDB_ERR; }
-        page_init(sp, sec_pno, PAGE_TYPE_DATA);
-        bp_unpin_page(&se->bp, 0, sec_pno, 1);
-        bp_flush_table(&se->bp, 0);
-        bp_evict_table(&se->bp, 0);
-        rel->secondary_root_page_no[i] = sec_pno;
+    int rc = disk_read_header(&dm, &fh);
+    if (rc == MYDB_OK) {
+        fh.table_id = rel->table_id;
+        if (rel->columns[rel->pk_col_idx].is_auto_increment)
+            fh.flags |= FILEHDR_FLAG_AUTO_INCREMENT;
+        rc = disk_write_header(&dm, &fh);
     }
 
     disk_close(&dm);
+    if (rc != MYDB_OK) { disk_destroy(path); return MYDB_ERR; }
+
+    /* Open the table under its real id: its file goes into the files
+     * hash, where the buffer pool finds it for the roots below. */
+    OpenTable *ot = open_table(se, rel);
+    if (!ot) { disk_destroy(path); return MYDB_ERR; }
+
+    /* The clustered root, then one root per UNIQUE index, each an empty
+     * leaf, left dirty for the commit to write. */
+    uint32_t pno;
+    uint8_t *page = bp_alloc_page(&se->bp, ot->id, &pno);
+    if (!page) goto fail;
+    page_init(page, pno, PAGE_TYPE_DATA);
+    bp_unpin_page(&se->bp, ot->id, pno, 1);
+    rel->root_page_no          = pno;
+    ot->clustered.root_page_no = pno;
+
+    for (int i = 0; i < rel->num_secondary_indexes; i++) {
+        page = bp_alloc_page(&se->bp, ot->id, &pno);
+        if (!page) goto fail;
+        page_init(page, pno, PAGE_TYPE_INDEX);
+        bp_unpin_page(&se->bp, ot->id, pno, 1);
+        rel->secondary_root_page_no[i] = pno;
+        ot->secondary[i].root_page_no  = pno;
+    }
     return MYDB_OK;
+
+fail:
+    /* Drop the table's pages (they go with the file), close the table,
+     * close and forget the file, and remove it. */
+    bp_evict_table(&se->bp, ot->id);
+    close_table(se, ot);
+    forget_file(se, ot->id);
+    disk_destroy(path);
+    return MYDB_ERR;
 }
 
 /*
- * Close the open handle for (schema_name, table_name) if cached and unlink
- * its file.
+ * Close the open handle for table_id if cached, close and forget its file,
+ * and unlink the file (the names build its path).
  *
  * v3: no SchemaFile or Catalog side-effects.  partition_manager calls
  * schema_remove_relation() and cat_track_alloc() around this call.
  */
-int storage_drop_table(StorageEngine *se,
+int storage_drop_table(StorageEngine *se, int table_id,
                        const char *schema_name, const char *table_name)
 {
     if (!se || !se->initialized || !schema_name || !table_name)
         return MYDB_ERR;
 
-    OpenTable *ot = find_open(se, schema_name, table_name);
+    /* The pages go with the file: drop them without writing. A closed
+     * table can still have pages in the pool, so this runs either way. */
+    bp_evict_table(&se->bp, table_id);
+    OpenTable *ot = find_open(se, table_id);
     if (ot) close_table(se, ot);
+    forget_file(se, table_id);
 
     char path[512];
     if (build_path(se, path, sizeof(path), schema_name, table_name) != MYDB_OK)
@@ -492,10 +649,15 @@ int storage_drop_table(StorageEngine *se,
  * Allocate a secondary-index root page, initialise its B+ tree, and
  * backfill all existing clustered rows into it.
  *
+ * The index is built first and registered in rel only after the backfill
+ * succeeded, so a failed CREATE INDEX leaves rel unchanged (review
+ * finding 8). The tree is built in the open table's free secondary slot,
+ * which nothing reads while num_secondary_indexes does not count it.
+ *
  * Caller (partition_manager) must:
- *   - Pass the WRITABLE RelationDef* (from SchemaFile) — this function
- *     mutates rel->secondary_col_idx, rel->secondary_root_page_no, and
- *     rel->num_secondary_indexes in place.
+ *   - Pass the WRITABLE RelationDef* (from SchemaFile) — on success this
+ *     function sets rel->secondary_col_idx, rel->secondary_root_page_no,
+ *     and rel->num_secondary_indexes in place.
  *   - Call schema_flush_relation() after this returns to persist the
  *     updated RelationDef.
  *   - Call schema_bump_relation_pages() and cat_track_alloc() for quota.
@@ -520,30 +682,28 @@ int storage_add_index(StorageEngine *se, RelationDef *rel, int col_idx)
     OpenTable *ot = open_table(se, rel);
     if (!ot) return MYDB_ERR;
 
-    /* Allocate a new root page for the secondary B-tree */
+    /* Allocate a new root page for the secondary B-tree (through the
+     * buffer pool, like the roots storage_create_table makes) */
     uint32_t sec_pno;
-    int rc = disk_alloc_page(&ot->dm, &sec_pno);
-    if (rc != MYDB_OK) return rc;
-
-    uint8_t *sp = bp_fetch_page(&se->bp, &ot->dm, ot->id, sec_pno);
+    int rc;
+    uint8_t *sp = bp_alloc_page(&se->bp, ot->id, &sec_pno);
     if (!sp) return MYDB_ERR;
     page_init(sp, sec_pno, PAGE_TYPE_INDEX);
     bp_unpin_page(&se->bp, ot->id, sec_pno, 1);
 
-    /* Register the new index in the in-memory RelationDef */
+    /* The slot the new index will take; rel is not changed until the
+     * backfill succeeded (see the end). */
     int idx_slot = rel->num_secondary_indexes;
-    rel->secondary_col_idx[idx_slot]      = (uint8_t)col_idx;
-    rel->secondary_root_page_no[idx_slot] = sec_pno;
-    rel->num_secondary_indexes++;
 
     /* Wire up the BTree handle in the open-table slot */
     uint8_t is_sec = rel->columns[col_idx].is_unique ? 1 : 2;
-    btree_init(&ot->secondary[idx_slot], &se->bp, &ot->dm, ot->id,
-               sec_pno, rel->columns[col_idx].type, is_sec);
+    btree_init(&ot->secondary[idx_slot], &se->bp, ot->id,
+               sec_pno, rel->columns[col_idx].type,
+               rel->columns[rel->pk_col_idx].type, is_sec);
 
     /* Backfill: scan every existing row and insert into the new secondary
-     * B-tree.  We collect the full row from the clustered leaf and use the
-     * cursor's last_page_no / last_slot as the RID to store in the leaf. */
+     * B-tree.  We collect the full row from the clustered leaf and store
+     * the row's PK in the secondary record (T-033). */
     Cursor btree_cur;
     if (btree_cursor_open(&ot->clustered, &btree_cur) != MYDB_OK)
         return MYDB_ERR;
@@ -561,25 +721,32 @@ int storage_add_index(StorageEngine *se, RelationDef *rel, int col_idx)
         /* Skip NULL values — nulls are not indexed */
         if (row.cols[col_idx].is_null) continue;
 
-        RID rid = { btree_cur.last_page_no, btree_cur.last_slot };
+        /* The row's PK, from the clustered record's key */
+        Value pk_val;
+        record_get_pk(rec_buf, rel->columns[rel->pk_col_idx].type, &pk_val);
 
-        /* Secondary record: 2B klen + key bytes + 4B page_no + 2B slot_no.
-         * Maximum key size is MAX_VARCHAR_LEN, so the tight bound is
-         * MAX_VARCHAR_LEN+2+4+2 = 158 B — no need for a full PAGE_SIZE buffer. */
-        uint8_t  srec[MAX_VARCHAR_LEN + 2 + 4 + 2];
-        uint16_t slen = build_secondary_record(&row.cols[col_idx], rid, srec);
+        /* Secondary record: 2B klen + key bytes + PK bytes.
+         * Both are at most 2 + MAX_VARCHAR_LEN bytes encoded, so the tight
+         * bound is SEC_REC_MAX = 306 B — no need for a full PAGE_SIZE buffer. */
+        uint8_t  srec[SEC_REC_MAX];
+        uint16_t slen = build_secondary_record(&row.cols[col_idx], &pk_val, srec);
 
+        /* Every error ends the backfill, a duplicate too: a unique index
+         * must not be built with rows left out of it. */
         rc = btree_insert(&ot->secondary[idx_slot],
                           &row.cols[col_idx], srec, slen, NULL);
-        if (rc != MYDB_OK && rc != MYDB_ERR_DUPLICATE) {
+        if (rc != MYDB_OK) {
             btree_cursor_close(&btree_cur);
             return rc;
         }
     }
     btree_cursor_close(&btree_cur);
 
-    rel->secondary_root_page_no[idx_slot] = ot->secondary[idx_slot].root_page_no;
-
+    /* The backfill succeeded: register the new index in the in-memory
+     * RelationDef. */
+    rel->secondary_col_idx[idx_slot]      = (uint8_t)col_idx;
+    rel->secondary_root_page_no[idx_slot] = sec_pno;
+    rel->num_secondary_indexes++;
     return MYDB_OK;
 }
 
@@ -590,7 +757,7 @@ int storage_add_index(StorageEngine *se, RelationDef *rel, int col_idx)
 static int read_record_by_rid(StorageEngine *se, OpenTable *ot, RID rid,
                                uint8_t *rec_out, uint16_t *len_out)
 {
-    uint8_t *page = bp_fetch_page(&se->bp, &ot->dm, ot->id, rid.page_no);
+    uint8_t *page = bp_fetch_page(&se->bp, ot->id, rid.page_no);
     if (!page) return MYDB_ERR;
 
     uint16_t data_off, data_sz;
@@ -626,25 +793,59 @@ int storage_insert(StorageEngine *se, RelationDef *rel,
 
     int pk = rel->pk_col_idx;
 
+    /*
+     * 1. Check every tree before changing any. Each btree_insert checks
+     * only its own tree, so if a UNIQUE index found the duplicate during
+     * its own insert, the row would already be in the clustered tree (and
+     * in the indexes before it), with nothing to take it out again.
+     * btree_insert keeps its own checks as a safety net.
+     */
+    BTreeSearchResult res;
+    if (btree_search(&ot->clustered, &row->cols[pk], &res) != MYDB_OK) return MYDB_ERR;
+    if (res.found) return MYDB_ERR_DUPLICATE;
+
+    for (int i = 0; i < rel->num_secondary_indexes; i++) {
+        int ci = rel->secondary_col_idx[i];
+        /* a NULL is never a duplicate: it gets no index entry (T-035) */
+        if (!rel->columns[ci].is_unique || row->cols[ci].is_null) continue;
+        if (btree_search(&ot->secondary[i], &row->cols[ci], &res) != MYDB_OK)
+            return MYDB_ERR;
+        if (res.found) return MYDB_ERR_DUPLICATE;
+    }
+
+    /* 2. the row. A failure here (I/O, no free page) changes nothing. */
     uint8_t  rec_buf[PAGE_SIZE];
     uint16_t rec_len = build_clustered_record(rel, row, trx_id, rec_buf);
 
     RID rid;
     int rc = btree_insert(&ot->clustered, &row->cols[pk], rec_buf, rec_len, &rid);
     if (rc != MYDB_OK) return rc;
-    rel->root_page_no = ot->clustered.root_page_no;
 
+    /* 3. the index entries. A failure here (I/O, no free page) takes out
+     * what was added: the entries before this index, then the row. There
+     * is no undo log before WAL; if one of these deletes fails too, the
+     * row is left with entries missing. */
     for (int i = 0; i < rel->num_secondary_indexes; i++) {
         int ci = rel->secondary_col_idx[i];
-        uint8_t  srec[MAX_VARCHAR_LEN + 2 + 4 + 2];
-        uint16_t slen = build_secondary_record(&row->cols[ci], rid, srec);
+        /* NULLs are not indexed, same as the CREATE INDEX backfill. A NULL
+         * would encode as 0, take key 0 and clash with a real 0 or a
+         * second NULL (T-035). */
+        if (row->cols[ci].is_null) continue;
+        uint8_t  srec[SEC_REC_MAX];
+        uint16_t slen = build_secondary_record(&row->cols[ci], &row->cols[pk], srec);
 
         rc = btree_insert(&ot->secondary[i], &row->cols[ci], srec, slen, NULL);
-        if (rc != MYDB_OK) return rc;
-        rel->secondary_root_page_no[i] = ot->secondary[i].root_page_no;
+        if (rc != MYDB_OK) {
+            for (int j = 0; j < i; j++) {
+                int cj = rel->secondary_col_idx[j];
+                if (row->cols[cj].is_null) continue;
+                btree_delete(&ot->secondary[j], &row->cols[cj], &row->cols[pk]);
+            }
+            btree_delete(&ot->clustered, &row->cols[pk], NULL);
+            return rc;
+        }
     }
 
-    se->last_written_dm = &ot->dm;
     if (rid_out) *rid_out = rid;
     return MYDB_OK;
 }
@@ -657,33 +858,102 @@ int storage_insert(StorageEngine *se, RelationDef *rel,
 /*  This function performs the pure B+ tree deletion.                  */
 /* ------------------------------------------------------------------ */
 
-int storage_delete(StorageEngine *se, RelationDef *rel, RID rid)
+/*
+ * Order of the steps, chosen so a failure leaves the least harm (there is
+ * no undo before WAL):
+ *   1. find the row (rid as a hint, or search) and pin its page: nothing is changed
+ *      yet, so a failure here returns with the table untouched.
+ *   2. copy the row out: the secondary entries need its column values.
+ *   3. delete the secondary entries. A failure here leaves an entry with
+ *      no row, which readers can see and skip. Deleting the row first is
+ *      never the other way round: a row with a missing entry is invisible
+ *      to index lookups and lets a UNIQUE duplicate in.
+ *   4. remove the clustered slot. The page is pinned and the slot was
+ *      checked in step 1, so this step cannot fail.
+ */
+int storage_delete(StorageEngine *se, RelationDef *rel, Value *pk, RID rid)
 {
-    if (!se || !se->initialized || !rel) return MYDB_ERR;
+    if (!se || !se->initialized || !rel || !pk) return MYDB_ERR;
 
     OpenTable *ot = open_table(se, rel);
     if (!ot) return MYDB_ERR;
 
-    uint8_t  rec[PAGE_SIZE];
-    uint16_t rec_len;
-    if (read_record_by_rid(se, ot, rid, rec, &rec_len) != MYDB_OK)
-        return MYDB_ERR;
+    /* 1. find the row and pin its page.
+     *
+     * rid is only a hint: a slot moves when its page changes. It is used
+     * if that slot still holds pk, otherwise the row is found by a search.
+     * The page must be a clustered leaf (PAGE_TYPE_DATA): page 0, internal
+     * pages and secondary leaves live in the same file. A PK is unique in
+     * the clustered tree, so a leaf slot holding it is this row. */
+    RID      pos  = rid;
+    uint8_t *page = NULL;
+    uint16_t data_off, data_sz;
 
-    Value pk_val;
-    record_get_pk(rec, rel->columns[rel->pk_col_idx].type, &pk_val);
-
-    uint16_t klen = ((uint16_t)rec[0] << 8) | rec[1];
-    uint16_t voff = 2 + klen + 2;
-    Row row;
-    memset(&row, 0, sizeof(row));
-    deserialize_row_value(rec + voff, rec_len - voff, rel, &row);
-
-    for (int i = 0; i < rel->num_secondary_indexes; i++) {
-        int ci = rel->secondary_col_idx[i];
-        btree_delete(&ot->secondary[i], &row.cols[ci]);
+    if (rid.page_no != INVALID_PAGE && rid.page_no != 0 &&
+        rid.page_no < table_file(se, ot->id)->num_pages) {
+        page = bp_fetch_page(&se->bp, ot->id, rid.page_no);
+        int still_here = 0;
+        if (page) {
+            PageHeader hdr;
+            page_read_header(page, &hdr);
+            if (hdr.page_type == PAGE_TYPE_DATA &&
+                page_get_record(page, rid.slot_no, &data_off, &data_sz) == MYDB_OK) {
+                Value pk_at_rid;
+                record_get_pk(page + data_off,
+                              rel->columns[rel->pk_col_idx].type, &pk_at_rid);
+                still_here = (value_compare(&pk_at_rid, pk) == 0);
+            }
+            if (!still_here) {
+                bp_unpin_page(&se->bp, ot->id, rid.page_no, 0);
+                page = NULL;
+            }
+        }
     }
 
-    return btree_delete(&ot->clustered, &pk_val);
+    if (!page) {
+        BTreeSearchResult res;
+        if (btree_search(&ot->clustered, pk, &res) != MYDB_OK) return MYDB_ERR;
+        if (!res.found) return MYDB_ERR_NOT_FOUND;
+        pos.page_no = res.page_no;
+        pos.slot_no = res.slot_no;
+
+        page = bp_fetch_page(&se->bp, ot->id, pos.page_no);
+        if (!page) return MYDB_ERR;
+        if (page_get_record(page, pos.slot_no, &data_off, &data_sz) != MYDB_OK) {
+            bp_unpin_page(&se->bp, ot->id, pos.page_no, 0);
+            return MYDB_ERR;
+        }
+    }
+
+    /* 2. copy the row out */
+    const uint8_t *rec  = page + data_off;
+    uint16_t       klen = ((uint16_t)rec[0] << 8) | rec[1];
+    uint16_t       voff = 2 + klen + 2;
+    Row row;
+    memset(&row, 0, sizeof(row));
+    deserialize_row_value(rec + voff, data_sz - voff, rel, &row);
+
+    /* 3. delete the secondary entries. An entry already gone counts as
+     * deleted. On a real failure the rest are still tried and the row is
+     * still removed, so only entries with no row can be left behind. */
+    int rc = MYDB_OK;
+    for (int i = 0; i < rel->num_secondary_indexes; i++) {
+        int ci = rel->secondary_col_idx[i];
+        /* a NULL has no index entry; deleting "its" key would remove
+         * another row's entry for 0 (T-035) */
+        if (row.cols[ci].is_null) continue;
+        /* this row's entry only: (value, PK) (T-036) */
+        int rc_i = btree_delete(&ot->secondary[i], &row.cols[ci], pk);
+        if (rc_i != MYDB_OK && rc_i != MYDB_ERR_NOT_FOUND) rc = rc_i;
+    }
+
+    /* 4. remove the clustered slot (cannot fail: page pinned, slot checked) */
+    int del_rc = page_delete_record(page, pos.slot_no);
+    assert(del_rc == MYDB_OK);
+    (void)del_rc;
+    bp_unpin_page(&se->bp, ot->id, pos.page_no, 1);
+
+    return rc;
 }
 
 /* ------------------------------------------------------------------ */
@@ -735,8 +1005,24 @@ int storage_update(StorageEngine *se, RelationDef *rel,
     int sec_changed[MAX_SECONDARY_IDX] = {0};
     for (int i = 0; i < rel->num_secondary_indexes; i++) {
         int ci = rel->secondary_col_idx[i];
-        sec_changed[i] = (value_compare(&old_row.cols[ci], &new_row->cols[ci]) != 0);
-        if (sec_changed[i]) {
+        /*
+         * Did the column change, counting NULL as its own state?
+         * value_compare() sees only the encoded value, and a NULL Value
+         * encodes as 0, so NULL -> 0 would look unchanged. NULLs have no
+         * index entry (T-035), so a change between NULL and a value must
+         * be seen.
+         */
+        const Value *old_v = &old_row.cols[ci];
+        const Value *new_v = &new_row->cols[ci];
+        if (old_v->is_null || new_v->is_null)
+            sec_changed[i] = (old_v->is_null != new_v->is_null);
+        else
+            sec_changed[i] = (value_compare(old_v, new_v) != 0);
+        /* a NULL is never a duplicate: it gets no index entry (T-035).
+         * Only a UNIQUE index rejects a value another row has; in a
+         * non-unique index rows may share it (T-036). */
+        if (sec_changed[i] && !new_row->cols[ci].is_null &&
+            rel->columns[ci].is_unique) {
             BTreeSearchResult res;
             if (btree_search(&ot->secondary[i], &new_row->cols[ci], &res) == MYDB_OK
                 && res.found)
@@ -744,31 +1030,37 @@ int storage_update(StorageEngine *se, RelationDef *rel,
         }
     }
 
+    /*
+     * An entry is rewritten when its column changed, or when the PK
+     * changed: the entry holds the PK (T-033), so after a PK change even
+     * an unchanged column's entry points to the old PK. The duplicate
+     * check above stays on sec_changed only: with an unchanged value the
+     * search would find this row's own entry.
+     */
     for (int i = 0; i < rel->num_secondary_indexes; i++) {
-        if (!sec_changed[i]) continue;
+        if (!sec_changed[i] && !pk_changed) continue;
         int ci = rel->secondary_col_idx[i];
-        btree_delete(&ot->secondary[i], &old_row.cols[ci]);
+        if (old_row.cols[ci].is_null) continue;   /* NULL had no entry (T-035) */
+        btree_delete(&ot->secondary[i], &old_row.cols[ci], &old_pk);   /* (value, old PK) */
     }
-    btree_delete(&ot->clustered, &old_pk);
+    btree_delete(&ot->clustered, &old_pk, NULL);
 
     uint8_t  new_rec[PAGE_SIZE];
     uint16_t new_rec_len = build_clustered_record(rel, new_row, trx_id, new_rec);
     RID new_rid;
     int rc = btree_insert(&ot->clustered, new_pk, new_rec, new_rec_len, &new_rid);
     if (rc != MYDB_OK) return rc;
-    rel->root_page_no = ot->clustered.root_page_no;
 
     for (int i = 0; i < rel->num_secondary_indexes; i++) {
-        if (!sec_changed[i]) continue;
+        if (!sec_changed[i] && !pk_changed) continue;
         int ci = rel->secondary_col_idx[i];
-        uint8_t  srec[MAX_VARCHAR_LEN + 2 + 4 + 2];
-        uint16_t slen = build_secondary_record(&new_row->cols[ci], new_rid, srec);
+        if (new_row->cols[ci].is_null) continue;  /* NULLs are not indexed (T-035) */
+        uint8_t  srec[SEC_REC_MAX];
+        uint16_t slen = build_secondary_record(&new_row->cols[ci], new_pk, srec);
         rc = btree_insert(&ot->secondary[i], &new_row->cols[ci], srec, slen, NULL);
         if (rc != MYDB_OK) return rc;
-        rel->secondary_root_page_no[i] = ot->secondary[i].root_page_no;
     }
 
-    se->last_written_dm = &ot->dm;
     return MYDB_OK;
 }
 
@@ -794,12 +1086,12 @@ Row *storage_get_by_index(StorageEngine *se, RelationDef *rel,
     OpenTable *ot = open_table(se, rel);
     if (!ot) return NULL;
 
-    /* Step 1: descend secondary tree → secondary record {klen, key, page_no, slot_no} */
+    /* Step 1: descend secondary tree → secondary record {klen, key, pklen, pk} */
     BTreeSearchResult sec_res;
     if (btree_search(&ot->secondary[sec_idx], key, &sec_res) != MYDB_OK) return NULL;
     if (!sec_res.found) return NULL;
 
-    uint8_t *sec_page = bp_fetch_page(&se->bp, &ot->dm, ot->id, sec_res.page_no);
+    uint8_t *sec_page = bp_fetch_page(&se->bp, ot->id, sec_res.page_no);
     if (!sec_page) return NULL;
 
     uint16_t doff, dsz;
@@ -808,36 +1100,16 @@ Row *storage_get_by_index(StorageEngine *se, RelationDef *rel,
         return NULL;
     }
 
-    /* Parse the RID out of the secondary record: [klen:2][key:klen][page_no:4][slot_no:2] */
-    const uint8_t *srec = sec_page + doff;
-    uint16_t klen = ((uint16_t)srec[0] << 8) | srec[1];
-    RID rid;
-    memcpy(&rid.page_no, srec + 2 + klen,     4);
-    memcpy(&rid.slot_no, srec + 2 + klen + 4, 2);
+    /* Parse the PK out of the secondary record: [klen:2][key][pk] */
+    Value pk;
+    secondary_record_get_pk(sec_page + doff, rel->columns[col_idx].type,
+                            rel->columns[rel->pk_col_idx].type, &pk);
     bp_unpin_page(&se->bp, ot->id, sec_res.page_no, 0);
 
-    /* Step 2: fetch full row from clustered tree using the RID */
-    uint8_t *clust_page = bp_fetch_page(&se->bp, &ot->dm, ot->id, rid.page_no);
-    if (!clust_page) return NULL;
-
-    uint16_t cdoff, cdsz;
-    if (page_get_record(clust_page, rid.slot_no, &cdoff, &cdsz) != MYDB_OK) {
-        bp_unpin_page(&se->bp, ot->id, rid.page_no, 0);
-        return NULL;
-    }
-
-    uint8_t rec[PAGE_SIZE];
-    memcpy(rec, clust_page + cdoff, cdsz);
-    bp_unpin_page(&se->bp, ot->id, rid.page_no, 0);
-
-    uint16_t cklen = ((uint16_t)rec[0] << 8) | rec[1];
-    uint16_t voff  = 2 + cklen + 2;
-
-    static Row result;
-    memset(&result, 0, sizeof(result));
-    deserialize_row_value(rec + voff, cdsz - voff, rel, &result);
-    result.rid = rid;
-    return &result;
+    /* Step 2: fetch the full row from the clustered tree by its PK. The
+     * returned row's rid is where the row is now, so a following
+     * pm_update / pm_delete by that rid acts on the right row. */
+    return storage_get_by_pk(se, rel, &pk);
 }
 
 /* ------------------------------------------------------------------ */
@@ -866,6 +1138,7 @@ Cursor *storage_scan_by_index(StorageEngine *se, RelationDef *rel,
     if (!sc) return NULL;
 
     memset(sc, 0, sizeof(StorageScan));
+    sc->se      = se;
     sc->ot      = ot;
     sc->rel     = rel;
     sc->sec_idx = sec_idx;
@@ -875,6 +1148,7 @@ Cursor *storage_scan_by_index(StorageEngine *se, RelationDef *rel,
         : btree_cursor_open   (&ot->secondary[sec_idx], &sc->btree_cur);
     if (rc != MYDB_OK) { free(sc); return NULL; }
 
+    ot->n_cursors++;   /* the entry stays open while the cursor is */
     return (Cursor *)sc;
 }
 
@@ -893,7 +1167,7 @@ Row *storage_get_by_pk(StorageEngine *se, RelationDef *rel, Value *pk)
     if (btree_search(&ot->clustered, pk, &res) != MYDB_OK) return NULL;
     if (!res.found) return NULL;
 
-    uint8_t *page = bp_fetch_page(&se->bp, &ot->dm, ot->id, res.page_no);
+    uint8_t *page = bp_fetch_page(&se->bp, ot->id, res.page_no);
     if (!page) return NULL;
 
     uint16_t data_off, data_sz;
@@ -941,6 +1215,7 @@ Cursor *storage_scan(StorageEngine *se, RelationDef *rel)
         return NULL;
     }
 
+    ot->n_cursors++;   /* the entry stays open while the cursor is */
     return (Cursor *)sc;
 }
 
@@ -964,6 +1239,7 @@ Cursor *storage_scan_from(StorageEngine *se, RelationDef *rel, Value *lo)
         return NULL;
     }
 
+    ot->n_cursors++;   /* the entry stays open while the cursor is */
     return (Cursor *)sc;
 }
 
@@ -992,45 +1268,38 @@ Row *cursor_next(Cursor *cur)
     /* ---- Secondary index scan ----
      *
      * Step 1: advance the secondary index cursor to get the next
-     *         secondary record: [klen:2BE][key:klen][page_no:4LE][slot_no:2LE]
-     * Step 2: parse the RID out of the secondary record.
-     * Step 3: fetch the full row from the clustered index using that RID.
+     *         secondary record: [klen:2BE][key][pk]
+     * Step 2: parse the PK out of the secondary record.
+     * Step 3: fetch the full row from the clustered index by that PK.
+     *
+     * An entry whose row is gone is skipped, not treated as the end of
+     * the scan. storage_delete can leave one behind when a secondary
+     * delete fails (it still removes the row, see there).
      */
-    uint16_t sec_len;
-    if (btree_cursor_next(&sc->btree_cur, sc->rec_buf, &sec_len) != MYDB_OK)
-        return NULL;
+    for (;;) {
+        uint16_t sec_len;
+        if (btree_cursor_next(&sc->btree_cur, sc->rec_buf, &sec_len) != MYDB_OK)
+            return NULL;
 
-    uint16_t klen = ((uint16_t)sc->rec_buf[0] << 8) | sc->rec_buf[1];
-    RID rid;
-    memcpy(&rid.page_no, sc->rec_buf + 2 + klen,     4);
-    memcpy(&rid.slot_no, sc->rec_buf + 2 + klen + 4, 2);
+        Value pk;
+        int ci = sc->rel->secondary_col_idx[sc->sec_idx];
+        secondary_record_get_pk(sc->rec_buf, sc->rel->columns[ci].type,
+                                sc->rel->columns[sc->rel->pk_col_idx].type, &pk);
 
-    /* Fetch the full row from the clustered index using the RID.
-     * The BufferPool pointer is accessible via the clustered BTree handle
-     * stored in the OpenTable (sc->ot->clustered.bp). */
-    BufferPool *bp = sc->ot->clustered.bp;
-    uint8_t *clust_page = bp_fetch_page(bp, &sc->ot->dm,
-                                         sc->ot->id, rid.page_no);
-    if (!clust_page) return NULL;
+        /* storage_get_by_pk returns its own static Row; copy it into the
+         * cursor so the row stays valid until the next cursor_next. */
+        Row *r = storage_get_by_pk(sc->se, sc->rel, &pk);
+        if (r) {
+            sc->current_row = *r;
+            return &sc->current_row;
+        }
 
-    uint16_t doff, dsz;
-    if (page_get_record(clust_page, rid.slot_no, &doff, &dsz) != MYDB_OK) {
-        bp_unpin_page(bp, sc->ot->id, rid.page_no, 0);
-        return NULL;
+        /* NULL is either "no such row" or a read error. Only the first
+         * is skipped; on an error the scan stops as before. */
+        BTreeSearchResult res;
+        if (btree_search(&sc->ot->clustered, &pk, &res) != MYDB_OK || res.found)
+            return NULL;
     }
-
-    uint8_t clust_rec[PAGE_SIZE];
-    memcpy(clust_rec, clust_page + doff, dsz);
-    bp_unpin_page(bp, sc->ot->id, rid.page_no, 0);
-
-    uint16_t cklen = ((uint16_t)clust_rec[0] << 8) | clust_rec[1];
-    uint16_t voff  = 2 + cklen + 2;
-
-    memset(&sc->current_row, 0, sizeof(Row));
-    deserialize_row_value(clust_rec + voff, dsz - voff,
-                          sc->rel, &sc->current_row);
-    sc->current_row.rid = rid;
-    return &sc->current_row;
 }
 
 void cursor_close(Cursor *cur)
@@ -1038,6 +1307,7 @@ void cursor_close(Cursor *cur)
     if (!cur) return;
     StorageScan *sc = (StorageScan *)cur;
     btree_cursor_close(&sc->btree_cur);
+    sc->ot->n_cursors--;
     free(sc);
 }
 
@@ -1068,18 +1338,21 @@ Row *storage_get_by_rid(StorageEngine *se, RelationDef *rel, RID rid)
 /*                                                                      */
 /*  partition_manager calls this before and after DDL/DML operations   */
 /*  to compute the page delta for quota tracking:                      */
-/*    pages_before = storage_table_page_count(se, name);              */
+/*    pages_before = storage_table_page_count(se, rel);               */
 /*    storage_insert(se, rel, row, trx_id, &rid);                     */
-/*    delta = storage_table_page_count(se, name) - pages_before;      */
+/*    delta = storage_table_page_count(se, rel) - pages_before;       */
 /*    cat_track_alloc(catalog, delta * PAGE_SIZE);                     */
+/*                                                                      */
+/*  It opens the table if it is not open yet, so the count is always   */
+/*  the real file size. Returning 0 for a table not opened yet made     */
+/*  the first write after a restart charge the whole file again        */
+/*  (review finding 4, 2026-12-01).                                     */
 /* ------------------------------------------------------------------ */
 
-uint32_t storage_table_page_count(StorageEngine *se,
-                                  const char *schema_name,
-                                  const char *table_name)
+uint32_t storage_table_page_count(StorageEngine *se, const RelationDef *rel)
 {
-    if (!se || !schema_name || !table_name) return 0;
-    OpenTable *ot = find_open(se, schema_name, table_name);
+    if (!se || !rel) return 0;
+    OpenTable *ot = open_table(se, rel);
     if (!ot) return 0;
-    return ot->dm.num_pages;
+    return table_file(se, ot->id)->num_pages;
 }

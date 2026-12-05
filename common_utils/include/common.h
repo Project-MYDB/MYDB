@@ -82,8 +82,10 @@
 /*  3: every checksum (data pages and metadata-file trailers) moved   */
 /*  from FNV-1a to CRC-32C, so files written by version 2 fail their  */
 /*  checksum and are refused by the version check first.              */
+/*  4: secondary index entries hold the row's PK instead of its RID   */
+/*  and are ordered by (key, PK): [klen][key][pk] (T-033, T-036).     */
 /* ------------------------------------------------------------------ */
-#define MYDB_FORMAT_VERSION  3
+#define MYDB_FORMAT_VERSION  4
 
 /* ------------------------------------------------------------------ */
 /*  v2 four-level hierarchy capacities                                */

@@ -1,7 +1,8 @@
 # common_utils modules (common.h, file_header, checksum) — extracted out
 # of storage_engine in WAL Phase 1 since they're system-wide, not
-# storage-specific.
-set(COMMON_UTILS_TEST_MODULES file_header checksum)
+# storage-specific. mydb_lru_list / mydb_hash_table followed later (they
+# were lru_list / bp_page_hash in storage_engine).
+set(COMMON_UTILS_TEST_MODULES file_header checksum mydb_lru_list mydb_hash_table)
 
 foreach(mod ${COMMON_UTILS_TEST_MODULES})
     add_executable(test_${mod} common_utils/test_${mod}.c)
@@ -11,7 +12,8 @@ endforeach()
 
 # Pure storage_engine modules (stateless I/O layer).
 set(STORAGE_ONLY_TEST_MODULES
-    disk_manager page buffer_pool btree relation_def)
+    disk_manager page buffer_pool btree relation_def storage_null_index storage_secondary_pk
+    storage_delete storage_insert open_table_cache)
 
 foreach(mod ${STORAGE_ONLY_TEST_MODULES})
     add_executable(test_${mod} storage_engine/test_${mod}.c)
@@ -115,3 +117,22 @@ add_test(NAME test_join_order COMMAND test_join_order)
 add_executable(test_joins execution_engine/test_joins.cpp)
 target_link_libraries(test_joins PRIVATE engine)
 add_test(NAME test_joins COMMAND test_joins)
+
+# DELETE: range, secondary index, full scan, point, FK cascade/SET NULL/
+# RESTRICT, on tables of several pages (rows are deleted by PK, a cursor's
+# matches are collected before deleting; review finding 1, 2026-12-01).
+add_executable(test_delete execution_engine/test_delete.cpp)
+target_link_libraries(test_delete PRIVATE engine)
+add_test(NAME test_delete COMMAND test_delete)
+
+# INSERT: a UNIQUE or PK duplicate leaves nothing behind, also inside
+# BEGIN ... COMMIT (review finding 2, 2026-12-01).
+add_executable(test_insert execution_engine/test_insert.cpp)
+target_link_libraries(test_insert PRIVATE engine)
+add_test(NAME test_insert COMMAND test_insert)
+
+# Quota: used_bytes and num_pages follow the table file's real size,
+# also after a restart and on CREATE INDEX (review finding 4, 2026-12-01).
+add_executable(test_quota execution_engine/test_quota.cpp)
+target_link_libraries(test_quota PRIVATE engine)
+add_test(NAME test_quota COMMAND test_quota)
