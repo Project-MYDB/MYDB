@@ -45,14 +45,6 @@
  */
 
 /* ------------------------------------------------------------------ */
-/*  Key — serialised form of a Value for storage and comparison       */
-/* ------------------------------------------------------------------ */
-typedef struct {
-    uint8_t  data[MAX_VARCHAR_LEN + 2]; /* largest possible key: VARCHAR(150) + 2B len */
-    uint16_t len;
-} BTreeKey;
-
-/* ------------------------------------------------------------------ */
 /*  BTree handle — one per index (clustered or secondary)             */
 /* ------------------------------------------------------------------ */
 typedef struct {
@@ -155,7 +147,9 @@ int btree_insert(BTree *bt, const Value *key,
 
 /*
  * Delete the record with the given key (exact match required).
- * Uses lazy deletion — marks the record as deleted in the page.
+ * Marks the record deleted and removes its directory slot at once; its
+ * bytes stay in the page until page_compact reclaims them (nothing calls
+ * page_compact today, review finding 3).
  * Returns MYDB_ERR_NOT_FOUND if key does not exist.
  *
  * Secondary tree: pk is the row's PK, and only the entry (key, pk) is
@@ -182,7 +176,8 @@ int btree_cursor_open_at(BTree *bt, const Value *lo, Cursor *cur);
  */
 int btree_cursor_next(Cursor *cur, uint8_t *data_out, uint16_t *len);
 
-/* Close the cursor, unpinning any held pages. */
+/* Close the cursor. It holds no pin between calls, so this only marks
+ * it done. */
 void btree_cursor_close(Cursor *cur);
 
 /* Return the height of the B+ tree (1 = root is a leaf, 2 = root +

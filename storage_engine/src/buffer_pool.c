@@ -72,6 +72,57 @@ static void bp_clear_frame(BufferPool *bp, int fi)
     bp->num_valid--;
 }
 
+/*
+ * Take a frame for a new page: the LRU unpinned frame, written out
+ * first if it is dirty, then cleared. Returns -1 if every frame is
+ * pinned or the dirty victim could not be written (it is then left as
+ * it was). Shared by bp_fetch_page and bp_alloc_page.
+ */
+static int bp_acquire_frame(BufferPool *bp)
+{
+    int victim = lru_find_victim(bp);
+    if (victim < 0) return -1; /* all frames pinned */
+
+    /*
+     * Flush the victim's page to disk if it was modified.
+     * Use the victim's own file, found by the victim's table_id — the
+     * caller's table is possibly a different one, and its file would get
+     * the victim's bytes.
+     */
+    const BPFrameKey *k = &bp->keys[victim];
+    if (k->is_valid && k->is_dirty) {
+        if (write_frame(bp, victim) != MYDB_OK)
+            return -1;
+    }
+
+    /*
+     * Clear the frame before the caller overwrites its bytes (T-037). If
+     * the caller's read or checksum fails, the frame is left cleared, not
+     * still keyed as the victim page with other bytes in it (a later hit
+     * would return wrong bytes, a later flush would write them over the
+     * victim on disk). The caller sets the new key only after it succeeds.
+     */
+    bp_clear_frame(bp, victim);
+    return victim;
+}
+
+/* Set frame fi to hold page (table_id, page_no): pinned once, in the page hash, at MRU. */
+static void bp_set_frame_page(BufferPool *bp, int fi, int table_id,
+                              uint32_t page_no, int dirty)
+{
+    BPFrameKey *k = &bp->keys[fi];
+    k->page_no   = page_no;
+    k->table_id  = table_id;
+    k->pin_count = 1;
+    k->is_dirty  = (uint8_t)dirty;
+    k->is_valid  = 1;
+    mydb_hash_table_add_frame(&bp->page_hash, table_id, page_no, fi);
+
+    /* the frame was emptied by bp_acquire_frame, so this counts it once */
+    bp->num_valid++;
+    mydb_lru_list_move_to_front(&bp->lru, fi);   /* promotes it to MRU */
+}
+
 /* ------------------------------------------------------------------ */
 /*  Public API                                                        */
 /* ------------------------------------------------------------------ */
@@ -133,57 +184,24 @@ uint8_t *bp_fetch_page(BufferPool *bp, int table_id, uint32_t page_no)
     DiskManager *dm = file_of(bp, table_id);
     if (!dm) return NULL;
 
-    /* find a victim frame */
-    int victim = lru_find_victim(bp);
-    if (victim < 0) return NULL; /* all frames pinned */
-
-    BPFrameKey *k = &bp->keys[victim];
-
-    /*
-     * Flush the victim's page to disk if it was modified.
-     * Use the victim's own file, found by the victim's table_id — `dm`
-     * above belongs to a possibly-different table, and using it would
-     * write the victim's bytes into the wrong file.
-     */
-    if (k->is_valid && k->is_dirty) {
-        if (write_frame(bp, victim) != MYDB_OK)
-            return NULL;
-    }
-
-    /*
-     * Clear the frame before the read overwrites its bytes (T-037). If
-     * the read or the checksum fails below, the frame is left cleared, not
-     * still keyed as the victim page with other bytes in it (a later hit
-     * would return wrong bytes, a later flush would write them over the
-     * victim on disk). The new key is set only after the load succeeds.
-     */
-    bp_clear_frame(bp, victim);
+    /* find a victim frame (written out if dirty, then cleared) */
+    int victim = bp_acquire_frame(bp);
+    if (victim < 0) return NULL;
 
     /* Load the requested page into this frame */
     if (disk_read_page(dm, page_no, bp->pages[victim]) != MYDB_OK)
         return NULL;
 
     /*
-     * Verify checksum on read. Skip verification for freshly-allocated
-     * pages (header page_no == 0), which haven't been page_init'd yet —
-     * bp_alloc_page returns those zeroed pages so the caller can init them.
+     * Verify checksum on read, for every page. A new page is made in the
+     * pool by bp_alloc_page and never read from disk before it was
+     * written with a checksum, so a page that reads as all zeros (wiped,
+     * or never written) is an error, not an empty page (review finding 13).
      */
-    PageHeader phdr;
-    page_read_header(bp->pages[victim], &phdr);
-    if (phdr.page_no != 0 && page_verify_checksum(bp->pages[victim]) != MYDB_OK)
+    if (page_verify_checksum(bp->pages[victim]) != MYDB_OK)
         return NULL;
 
-    k->page_no   = page_no;
-    k->table_id  = table_id;
-    k->pin_count = 1;
-    k->is_dirty  = 0;
-    k->is_valid  = 1;
-    mydb_hash_table_add_frame(&bp->page_hash, table_id, page_no, victim);
-
-    /* the frame was emptied above, so this counts it once */
-    bp->num_valid++;
-    mydb_lru_list_move_to_front(&bp->lru, victim);   /* promotes victim to MRU */
-
+    bp_set_frame_page(bp, victim, table_id, page_no, 0);
     return bp->pages[victim];
 }
 
@@ -262,12 +280,20 @@ uint8_t *bp_alloc_page(BufferPool *bp, int table_id, uint32_t *page_no)
     uint32_t new_pno;
     if (disk_alloc_page(dm, &new_pno) != MYDB_OK) return NULL;
 
-    /* Now load it into a frame through the normal fetch path */
-    uint8_t *data = bp_fetch_page(bp, table_id, new_pno);
-    if (!data) return NULL;
+    /*
+     * Make the page in the pool, without reading back the zeros just
+     * written: a zeroed frame, dirty, so it is written with a checksum
+     * like any other page (review finding 13). The caller runs page_init
+     * (or copies a page over it). This is what WAL redo will need too: a
+     * new page is created in the pool, not read.
+     */
+    int fi = bp_acquire_frame(bp);
+    if (fi < 0) return NULL;
+    memset(bp->pages[fi], 0, PAGE_SIZE);
+    bp_set_frame_page(bp, fi, table_id, new_pno, 1);
 
     *page_no = new_pno;
-    return data;
+    return bp->pages[fi];
 }
 
 int bp_evict_table(BufferPool *bp, int table_id)

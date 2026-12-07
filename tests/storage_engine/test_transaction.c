@@ -39,12 +39,27 @@ static TransactionManager tm;
  * DiskManager*, the storage engine's open-table cache in the engine). */
 static MydbHashTable files;
 
+/*
+ * Allocate a page on disk and write it as a real, empty page (page_init
+ * + checksum). bp_fetch_page verifies every page it reads, so a page
+ * left as the zeros disk_alloc_page writes would be refused (review
+ * finding 13).
+ */
+static void alloc_valid_page(DiskManager *dm, uint32_t *pno)
+{
+    uint8_t buf[PAGE_SIZE];
+    disk_alloc_page(dm, pno);
+    page_init(buf, *pno, PAGE_TYPE_DATA);
+    page_set_checksum(buf);
+    disk_write_page(dm, *pno, buf);
+}
+
 static void setup_one(void)
 {
     unlink(TEST_FILE_A);
     disk_create(&dm_a, TEST_FILE_A);
     /* pre-allocate page 1 so tests can fetch it */
-    uint32_t pno; disk_alloc_page(&dm_a, &pno);
+    uint32_t pno; alloc_valid_page(&dm_a, &pno);
 
     mydb_hash_table_init(&files, 6);
     mydb_hash_table_add_ptr(&files, TABLE_A, 0, &dm_a);
@@ -60,8 +75,8 @@ static void setup_two(void)
     disk_create(&dm_a, TEST_FILE_A);
     disk_create(&dm_b, TEST_FILE_B);
     uint32_t pno;
-    disk_alloc_page(&dm_a, &pno);
-    disk_alloc_page(&dm_b, &pno);
+    alloc_valid_page(&dm_a, &pno);
+    alloc_valid_page(&dm_b, &pno);
 
     mydb_hash_table_init(&files, 6);
     mydb_hash_table_add_ptr(&files, TABLE_A, 0, &dm_a);

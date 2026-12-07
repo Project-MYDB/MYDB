@@ -122,11 +122,13 @@ void bp_destroy(BufferPool *bp);
 /*
  * Fetch a page. On hit: increments pin_count, moves to MRU, returns
  * pointer to frame data. On miss: evicts the LRU unpinned frame (flushing
- * it first if dirty), loads the page from disk, pins it.
+ * it first if dirty), loads the page from disk, verifies its checksum,
+ * pins it.
  *
  * Returns NULL if page_no==0 (use disk_read_header directly), if the
- * table has no file in `files`, or if all frames are pinned and no
- * victim can be found.
+ * table has no file in `files`, if all frames are pinned and no victim
+ * can be found, or if the read or the checksum fails (a page of zeros
+ * fails it too).
  */
 uint8_t *bp_fetch_page(BufferPool *bp, int table_id, uint32_t page_no);
 
@@ -152,8 +154,9 @@ int bp_flush_table(BufferPool *bp, int table_id);
 int bp_flush_dirty_all(BufferPool *bp);
 
 /*
- * Allocate a new page on disk, load it into a frame, pin it, and
- * return a pointer to the frame data. Sets *page_no to the new page number.
+ * Allocate a new page on disk, make it in a frame (zeroed, dirty, not
+ * read from disk), pin it, and return a pointer to the frame data. Sets
+ * *page_no to the new page number. The caller runs page_init on it.
  * The table's file is found in `files`; NULL if it is not there.
  */
 uint8_t *bp_alloc_page(BufferPool *bp, int table_id, uint32_t *page_no);

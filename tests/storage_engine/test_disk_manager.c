@@ -130,6 +130,39 @@ static void test_out_of_range_read(void)
     disk_close(&dm);
 }
 
+/*
+ * Review finding 14: pread_all / pwrite_all go on after a short read or
+ * write. A file that ends in the middle of a page gives a short read and
+ * then a read of 0 bytes: that must be an error, not an endless loop.
+ */
+static void test_truncated_page(void)
+{
+    printf("\n[test_truncated_page]\n");
+    cleanup();
+
+    DiskManager dm;
+    disk_create(&dm, TEST_FILE);
+    uint32_t pno;
+    disk_alloc_page(&dm, &pno);
+
+    uint8_t wbuf[PAGE_SIZE], rbuf[PAGE_SIZE];
+    for (int i = 0; i < PAGE_SIZE; i++) wbuf[i] = (uint8_t)(i * 7);
+    CHECK(disk_write_page(&dm, pno, wbuf) == MYDB_OK, "write a full page");
+    CHECK(disk_read_page(&dm, pno, rbuf) == MYDB_OK &&
+          memcmp(rbuf, wbuf, PAGE_SIZE) == 0, "read it back whole");
+
+    /* cut the file 100 bytes into the page */
+    CHECK(ftruncate(dm.fd, (off_t)pno * PAGE_SIZE + 100) == 0, "truncate mid page");
+    CHECK(disk_read_page(&dm, pno, rbuf) == MYDB_ERR, "reading the cut page fails");
+
+    /* writing the page again restores it */
+    CHECK(disk_write_page(&dm, pno, wbuf) == MYDB_OK &&
+          disk_read_page(&dm, pno, rbuf) == MYDB_OK &&
+          memcmp(rbuf, wbuf, PAGE_SIZE) == 0, "write it again, read it whole");
+
+    disk_close(&dm);
+}
+
 static void test_destroy(void)
 {
     printf("\n[test_destroy]\n");
@@ -154,6 +187,7 @@ int main(void)
     test_alloc_and_rw();
     test_header_update();
     test_out_of_range_read();
+    test_truncated_page();
     test_destroy();
 
     printf("\nResults: %d/%d passed\n", tests_passed, tests_run);
