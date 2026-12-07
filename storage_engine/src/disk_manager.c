@@ -2,6 +2,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <stddef.h>
 #include <unistd.h>
 #include <string.h>
 #include <stdio.h>
@@ -137,8 +138,9 @@ int disk_alloc_page(DiskManager *dm, uint32_t *new_page_no)
 {
     if (!dm || !new_page_no) return MYDB_ERR;
 
-    uint32_t pno    = dm->num_pages;
-    off_t    offset = (off_t)pno * PAGE_SIZE;
+    uint32_t pno       = dm->num_pages;
+    uint32_t new_count = pno + 1;
+    off_t    offset    = (off_t)pno * PAGE_SIZE;
 
     /* Extend the file with a zeroed page */
     uint8_t zero[PAGE_SIZE];
@@ -146,15 +148,18 @@ int disk_alloc_page(DiskManager *dm, uint32_t *new_page_no)
     if (pwrite_all(dm->fd, zero, PAGE_SIZE, offset) != MYDB_OK)
         return MYDB_ERR;
 
-    dm->num_pages++;
+    /*
+     * Persist updated page count in the file header: only its 4-byte
+     * num_pages field, not the whole 16 KB header page (review finding
+     * 17). The header has no checksum, so one field can change alone.
+     */
+    if (pwrite_all(dm->fd, &new_count, sizeof(new_count),
+                   (off_t)offsetof(FileHeader, num_pages)) != MYDB_OK)
+        return MYDB_ERR;
 
-    /* Persist updated page count in the file header */
-    FileHeader fh;
-    if (pread_all(dm->fd, &fh, sizeof(fh), 0) != MYDB_OK) return MYDB_ERR;
-    fh.num_pages = dm->num_pages;
-    if (pwrite_all(dm->fd, &fh, sizeof(fh), 0) != MYDB_OK) return MYDB_ERR;
-
-    *new_page_no = pno;
+    /* only after both writes, so a failure leaves the count as it was */
+    dm->num_pages = new_count;
+    *new_page_no  = pno;
     return MYDB_OK;
 }
 

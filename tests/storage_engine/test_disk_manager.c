@@ -2,6 +2,7 @@
 #include <assert.h>
 #include <string.h>
 #include <unistd.h>
+#include <fcntl.h>
 
 #include "disk_manager.h"
 
@@ -163,6 +164,46 @@ static void test_truncated_page(void)
     disk_close(&dm);
 }
 
+/*
+ * Review finding 17: disk_alloc_page writes only the 4-byte num_pages
+ * field of the header (it never reads the header), and moves the count
+ * in memory only after its writes succeed.
+ */
+static void test_alloc_header_count(void)
+{
+    printf("\n[test_alloc_header_count]\n");
+    cleanup();
+
+    DiskManager dm;
+    disk_create(&dm, TEST_FILE);
+    uint32_t pno;
+    CHECK(disk_alloc_page(&dm, &pno) == MYDB_OK && pno == 1, "alloc page 1");
+
+    int real_fd = dm.fd;
+
+    /* read-only fd: every write fails, the count must not move */
+    dm.fd = open(TEST_FILE, O_RDONLY);
+    CHECK(disk_alloc_page(&dm, &pno) == MYDB_ERR, "alloc on a read-only fd fails");
+    CHECK(dm.num_pages == 2, "the failed alloc left the count at 2");
+    close(dm.fd);
+
+    /* write-only fd: the header is not read, so the alloc works */
+    dm.fd = open(TEST_FILE, O_WRONLY);
+    CHECK(disk_alloc_page(&dm, &pno) == MYDB_OK && pno == 2,
+          "alloc on a write-only fd gives page 2");
+    CHECK(dm.num_pages == 3, "count is 3");
+    close(dm.fd);
+
+    dm.fd = real_fd;
+    CHECK(disk_alloc_page(&dm, &pno) == MYDB_OK && pno == 3, "next alloc gives page 3");
+    disk_close(&dm);
+
+    /* the header on disk holds the count, and the rest of it is intact */
+    CHECK(disk_open(&dm, TEST_FILE) == MYDB_OK, "reopen succeeds");
+    CHECK(dm.num_pages == 4, "header num_pages == 4 after reopen");
+    disk_close(&dm);
+}
+
 static void test_destroy(void)
 {
     printf("\n[test_destroy]\n");
@@ -188,6 +229,7 @@ int main(void)
     test_header_update();
     test_out_of_range_read();
     test_truncated_page();
+    test_alloc_header_count();
     test_destroy();
 
     printf("\nResults: %d/%d passed\n", tests_passed, tests_run);
