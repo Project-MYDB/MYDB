@@ -1,4 +1,4 @@
-/* PostgreSQL-protocol logins: engine_login_trusted, engine_login_password,
+/* PostgreSQL-protocol logins: engine_login_password,
  * engine_use_schema. */
 #include <stdio.h>
 #include <stdlib.h>
@@ -72,20 +72,6 @@ static void test_password(void)
     CHECK(eng.conn_pool.n_active == 0, "no session left open by failures");
 }
 
-static void test_trusted(void)
-{
-    printf("\n[engine_login_trusted]\n");
-    int id = 99;
-    CHECK(engine_login_trusted(&eng, USER, &id) == MYDB_OK && id >= 0,
-          "known user opens a session");
-    engine_logout(&eng, id);
-    CHECK(engine_login_trusted(&eng, "nobody", &id) == MYDB_ERR_NOT_FOUND &&
-          id == -1, "unknown user");
-    set_active(0);
-    CHECK(engine_login_trusted(&eng, USER, &id) == MYDB_ERR_PERM, "inactive user");
-    set_active(1);
-}
-
 static void test_pool_full(void)
 {
     printf("\n[connection pool]\n");
@@ -94,9 +80,7 @@ static void test_pool_full(void)
         if (engine_login_password(&eng, USER, PASS, &ids[i]) != MYDB_OK) ok = 0;
     CHECK(ok, "the pool fills up");
     CHECK(engine_login_password(&eng, USER, PASS, &id) == MYDB_ERR_FULL && id == -1,
-          "one more: MYDB_ERR_FULL (password)");
-    CHECK(engine_login_trusted(&eng, USER, &id) == MYDB_ERR_FULL,
-          "one more: MYDB_ERR_FULL (trusted)");
+          "one more: MYDB_ERR_FULL");
     engine_logout(&eng, ids[5]);
     CHECK(engine_login_password(&eng, USER, PASS, &id) == MYDB_OK && id == ids[5],
           "a freed slot is reused");
@@ -206,7 +190,6 @@ int main(void)
     }
 
     test_password();
-    test_trusted();
     test_pool_full();
     test_use_schema_for();
     test_explicit_connection();

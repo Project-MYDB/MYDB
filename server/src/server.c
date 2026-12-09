@@ -47,20 +47,26 @@ static int unix_socket_in_use(const char *path)
  * and leaves that listener's fd at -1. */
 static void open_pg_listeners(Server *srv)
 {
-    PgConfig cfg;
-    pg_config_load(&cfg);
+    const PgConfig *cfg = &srv->pg_cfg;
 
     if (tcp_listener_init_ex(&srv->pg_tcp_listener,
-                             srv->tcp_listener.bind_addr, cfg.port) != 0)
+                             srv->tcp_listener.bind_addr, cfg->port) != 0)
         fprintf(stderr, "mydb-server: pgwire: cannot listen on TCP %s:%u\n",
-                srv->tcp_listener.bind_addr, cfg.port);
+                srv->tcp_listener.bind_addr, cfg->port);
+    else if (cfg->auth_host == PG_AUTH_PASSWORD &&
+             strncmp(srv->tcp_listener.bind_addr, "127.", 4) != 0)
+        /* No TLS: the password crosses the network readable. */
+        fprintf(stderr, "mydb-server: pgwire: WARNING: cleartext passwords "
+                        "accepted on TCP %s; bind to 127.0.0.1 or set "
+                        "MYDB_PG_AUTH_HOST=reject\n",
+                srv->tcp_listener.bind_addr);
 
     /* The socket sits beside mydb.sock; psql expects exactly this name. */
     const char *mydb = srv->listener.socket_path;
     const char *slash = strrchr(mydb, '/');
     char path[sizeof(srv->listener.socket_path) + 32];
     snprintf(path, sizeof(path), "%.*s/.s.PGSQL.%u",
-             slash ? (int)(slash - mydb) : 1, slash ? mydb : ".", cfg.port);
+             slash ? (int)(slash - mydb) : 1, slash ? mydb : ".", cfg->port);
 
     /* listener_init_path removes an existing file, which in a shared
      * directory could be a running PostgreSQL's socket. */
@@ -77,6 +83,7 @@ int server_init(Server *srv, struct EngineState *eng)
     srv->eng     = eng;
     srv->running = 0;
     session_mgr_init(&srv->sessions);
+    pg_config_load(&srv->pg_cfg);
     /* 0 is a real fd: closing an unopened listener must not close stdin. */
     srv->listener.fd        = -1;
     srv->tcp_listener.fd    = -1;
@@ -104,7 +111,8 @@ static void drop_session(Server *srv, Session *s)
 }
 
 /* Take a freshly accepted fd into a session of the given protocol. */
-static void accept_client(Server *srv, int cfd, SessionProto proto)
+static void accept_client(Server *srv, int cfd, SessionProto proto,
+                          int is_local)
 {
     if (cfd < 0) return;
     Session *s = session_create(&srv->sessions, cfd);
@@ -116,7 +124,7 @@ static void accept_client(Server *srv, int cfd, SessionProto proto)
     if (proto == PROTO_PG) {
         /* The PostgreSQL client speaks first: send nothing. */
         pg_conn_set_timeouts(cfd);
-        s->pg = pg_conn_create();
+        s->pg = pg_conn_create(&srv->pg_cfg, is_local);
         if (!s->pg) drop_session(srv, s);
     } else if (auth_send_handshake(s) != 0) {
         drop_session(srv, s);
@@ -130,7 +138,11 @@ static void service_session(Server *srv, Session *s)
     uint8_t payload[PROTO_MAX_PAYLOAD];
 
     if (s->proto == PROTO_PG) {
-        if (pg_conn_service(s->pg, s->client_fd) != 0) drop_session(srv, s);
+        int rc = pg_conn_service(s->pg, s->client_fd, srv->eng);
+        /* The engine session, if the login got that far; drop_session logs
+         * it out, so this must be copied whether or not rc is 0. */
+        s->conn_id = s->pg->conn_id;
+        if (rc != 0) drop_session(srv, s);
         return;
     }
 
@@ -218,19 +230,29 @@ int server_run(Server *srv)
             if (errno == EINTR) continue;   /* interrupted by a signal */
             break;
         }
+
+        /* Close PostgreSQL clients that have taken too long to log in.
+         * poll() times out every 5 s, so this runs at least that often. */
+        for (int i = 0; i < MAX_SESSIONS; i++) {
+            Session *s = &srv->sessions.slots[i];
+            if (s->active && s->proto == PROTO_PG && s->pg &&
+                pg_conn_check_timeout(s->pg, s->client_fd) != 0)
+                drop_session(srv, s);
+        }
+
         if (n == 0) continue;               /* timeout — re-check running */
 
         /* New connections. */
         if (fds[0].revents & POLLIN)
-            accept_client(srv, listener_accept(&srv->listener), PROTO_MYDB);
+            accept_client(srv, listener_accept(&srv->listener), PROTO_MYDB, 1);
         if (fds[1].revents & POLLIN)
             accept_client(srv, tcp_listener_accept(&srv->tcp_listener),
-                          PROTO_MYDB);
+                          PROTO_MYDB, 0);
         if (fds[2].revents & POLLIN)
-            accept_client(srv, listener_accept(&srv->pg_listener), PROTO_PG);
+            accept_client(srv, listener_accept(&srv->pg_listener), PROTO_PG, 1);
         if (fds[3].revents & POLLIN)
             accept_client(srv, tcp_listener_accept(&srv->pg_tcp_listener),
-                          PROTO_PG);
+                          PROTO_PG, 0);
 
         /* Existing sessions with data (or hangup) waiting. */
         for (nfds_t k = NLISTENERS; k < nfds; k++) {

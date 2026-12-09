@@ -171,13 +171,11 @@ int engine_login(EngineState *eng,
  * first 256 bytes would both match; a longer one is refused instead. */
 #define ENGINE_MAX_PASSWORD_LEN  256
 
-/* PostgreSQL-protocol logins.  Each opens a session like
+/* PostgreSQL-protocol login.  Opens a session like
  * engine_login_response does and writes the new conn_id (>= 0) to
- * *conn_id_out, which is -1 on any failure.  Neither touches the "active
+ * *conn_id_out, which is -1 on any failure.  It does not touch the "active
  * connection" an embedded caller relies on.
  *
- * engine_login_trusted: no password; the caller has already decided the
- *   peer is trusted.  Only the user's existence and is_active are checked.
  * engine_login_password: plaintext password, compared in constant time.
  *   For an unknown user a hash is still computed, so the answer takes as
  *   long as for a wrong password.  An empty password, or one longer than
@@ -189,8 +187,6 @@ int engine_login(EngineState *eng,
  *   MYDB_ERR_FULL       connection pool full
  *   MYDB_ERR            partition load failure, bad arguments
  * (the caller reports NOT_FOUND and PERM identically). */
-int engine_login_trusted(EngineState *eng, const char *username,
-                         int *conn_id_out);
 int engine_login_password(EngineState *eng, const char *username,
                           const char *password, int *conn_id_out);
 

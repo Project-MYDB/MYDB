@@ -6,6 +6,7 @@
 #include "listener.h"
 #include "tcp_listener.h"
 #include "session.h"
+#include "pg_config.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -28,6 +29,7 @@ struct EngineState;
 typedef struct {
     Listener            listener;
     TcpListener         tcp_listener;
+    PgConfig            pg_cfg;           /* $MYDB_PG_*; outlives sessions */
     Listener            pg_listener;      /* .s.PGSQL.<port>; fd -1 if off */
     TcpListener         pg_tcp_listener;  /* $MYDB_PG_PORT;   fd -1 if off */
     SessionManager      sessions;

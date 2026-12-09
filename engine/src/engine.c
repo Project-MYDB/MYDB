@@ -532,21 +532,7 @@ int engine_login_response(EngineState *eng, const char *username,
     return session_open(eng, &u, username, conn_id_out);
 }
 
-/* PostgreSQL-protocol logins (declared in engine.h). */
-int engine_login_trusted(EngineState *eng, const char *username,
-                         int *conn_id_out)
-{
-    if (!eng || !username || !conn_id_out) return MYDB_ERR;
-    *conn_id_out = -1;
-
-    UserSlot u;
-    int rc = users_find_by_name(&eng->system_schema.users, username, &u);
-    if (rc != MYDB_OK) return rc;        /* MYDB_ERR_NOT_FOUND on miss */
-    if (!u.is_active) return MYDB_ERR_PERM;
-
-    return session_open(eng, &u, username, conn_id_out);
-}
-
+/* PostgreSQL-protocol login (declared in engine.h). */
 int engine_login_password(EngineState *eng, const char *username,
                           const char *password, int *conn_id_out)
 {

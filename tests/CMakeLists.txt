@@ -158,3 +158,9 @@ add_executable(test_pg_startup pgwire/test_pg_startup.c)
 target_link_libraries(test_pg_startup PRIVATE mydb_pgwire)
 add_test(NAME test_pg_startup COMMAND test_pg_startup)
 set_tests_properties(test_pg_startup PROPERTIES TIMEOUT 30)
+
+# pgwire: logging in over a socketpair against a real engine.
+add_executable(test_pg_auth pgwire/test_pg_auth.c)
+target_link_libraries(test_pg_auth PRIVATE mydb_pgwire)
+add_test(NAME test_pg_auth COMMAND test_pg_auth)
+set_tests_properties(test_pg_auth PROPERTIES TIMEOUT 60)

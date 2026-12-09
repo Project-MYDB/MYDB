@@ -182,6 +182,9 @@ int main(void)
     snprintf(path, sizeof(path), "%s/mydb.sock", tmp_dir);
     setenv("MYDB_SOCKET", path, 1);
     setenv("MYDB_TCP_BIND_ADDR", "127.0.0.1", 1);
+    /* No engine here, so every PostgreSQL login must be refused. */
+    setenv("MYDB_PG_AUTH_LOCAL", "reject", 1);
+    setenv("MYDB_PG_AUTH_HOST", "reject", 1);
 
     test_routing();
     test_pg_unavailable();
