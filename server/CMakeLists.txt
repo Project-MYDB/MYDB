@@ -24,6 +24,23 @@ target_include_directories(mydb_server PUBLIC
 )
 # The server calls engine_* (auth, dispatch, logout) and crypto_* (nonce
 # generation), and frames packets via mydb_proto.
-target_link_libraries(mydb_server PUBLIC engine common_utils mydb_proto)
+target_link_libraries(mydb_server PUBLIC engine common_utils mydb_proto
+                      mydb_pgwire)
 
 target_compile_options(mydb_server PRIVATE -Wall -Wextra -Wpedantic)
+
+# mydb_pgwire — PostgreSQL wire protocol support.  It needs only
+# common_utils (MAX_USERNAME) and must not depend on mydb_server, which
+# links it.
+add_library(mydb_pgwire STATIC
+    pg/src/pg_buf.c
+    pg/src/pg_conn.c
+    pg/src/pg_config.c
+    pg/src/pg_msg.c
+    pg/src/pg_startup.c
+)
+target_include_directories(mydb_pgwire PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/pg/include
+)
+target_link_libraries(mydb_pgwire PUBLIC common_utils)
+target_compile_options(mydb_pgwire PRIVATE -Wall -Wextra -Wpedantic)

@@ -136,3 +136,25 @@ add_test(NAME test_insert COMMAND test_insert)
 add_executable(test_quota execution_engine/test_quota.cpp)
 target_link_libraries(test_quota PRIVATE engine)
 add_test(NAME test_quota COMMAND test_quota)
+
+# pgwire: the PostgreSQL message builder.
+add_executable(test_pg_buf pgwire/test_pg_buf.c)
+target_link_libraries(test_pg_buf PRIVATE mydb_pgwire)
+add_test(NAME test_pg_buf COMMAND test_pg_buf)
+
+# server: the Unix and TCP listeners.
+add_executable(test_listener server/test_listener.c)
+target_link_libraries(test_listener PRIVATE mydb_server)
+add_test(NAME test_listener COMMAND test_listener)
+
+# server: the event loop's PostgreSQL listeners and routing.
+add_executable(test_server server/test_server.c)
+target_link_libraries(test_server PRIVATE mydb_server)
+add_test(NAME test_server COMMAND test_server)
+set_tests_properties(test_server PROPERTIES TIMEOUT 30)
+
+# pgwire: the first packets of a connection (SSL/GSS/Cancel/Startup).
+add_executable(test_pg_startup pgwire/test_pg_startup.c)
+target_link_libraries(test_pg_startup PRIVATE mydb_pgwire)
+add_test(NAME test_pg_startup COMMAND test_pg_startup)
+set_tests_properties(test_pg_startup PROPERTIES TIMEOUT 30)

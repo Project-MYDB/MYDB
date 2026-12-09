@@ -34,6 +34,13 @@ typedef enum {
     SESSION_CLOSING           /* QUIT received; cleanup in progress    */
 } SessionState;
 
+typedef enum {
+    PROTO_MYDB = 0,           /* MyDB protocol (the default)           */
+    PROTO_PG                  /* PostgreSQL wire protocol              */
+} SessionProto;
+
+struct PgConn;
+
 typedef struct {
     int          client_fd;              /* socket to this client; -1 if free */
     int          conn_id;                /* engine handle; -1 until auth      */
@@ -42,6 +49,8 @@ typedef struct {
     SessionState state;
     uint8_t      nonce[MYDB_NONCE_LEN];  /* auth challenge; zeroed after use  */
     bool         active;                 /* false = slot is free              */
+    SessionProto proto;                  /* set by the accepting listener     */
+    struct PgConn *pg;                   /* PROTO_PG only; owned by server.c  */
 } Session;
 
 typedef struct {

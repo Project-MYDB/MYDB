@@ -14,8 +14,10 @@ extern "C" {
 /*
  * server.h — the poll() event loop (server Layer 6).
  *
- * Single-threaded: one loop watches both listener fds (Unix + TCP, always
- * both active) and every active session fd.  Exactly one statement executes
+ * Single-threaded: one loop watches the listener fds and every active
+ * session fd.  The MyDB listeners (Unix + TCP) are required; the two
+ * PostgreSQL listeners are optional, and the server runs without whichever
+ * of them cannot be opened.  Exactly one statement executes
  * at a time (a session is marked SESSION_BUSY only for the synchronous
  * duration of dispatch), so the engine needs no locking yet — concurrency
  * is a later layer.
@@ -26,6 +28,8 @@ struct EngineState;
 typedef struct {
     Listener            listener;
     TcpListener         tcp_listener;
+    Listener            pg_listener;      /* .s.PGSQL.<port>; fd -1 if off */
+    TcpListener         pg_tcp_listener;  /* $MYDB_PG_PORT;   fd -1 if off */
     SessionManager      sessions;
     struct EngineState *eng;       /* borrowed; owned by the caller */
     volatile sig_atomic_t running;
