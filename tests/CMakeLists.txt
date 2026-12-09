@@ -91,7 +91,7 @@ add_test(NAME test_system_schema COMMAND test_system_schema)
 # the new pm_* / ExecContext / pctx_* API (see project-progress memory).
 # test_storage in particular must be re-conceived — the old stateful storage
 # API it exercised no longer exists.
-set(ENGINE_TEST_MODULES database_file crypto)
+set(ENGINE_TEST_MODULES database_file crypto engine_login)
 foreach(mod ${ENGINE_TEST_MODULES})
     add_executable(test_${mod} engine/test_${mod}.c)
     target_link_libraries(test_${mod} PRIVATE engine)

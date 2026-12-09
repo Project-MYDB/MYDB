@@ -174,6 +174,21 @@ static void test_random_salt_changes(void)
 }
 
 
+static void test_timingsafe_bcmp(void)
+{
+    printf("\n[test_timingsafe_bcmp]\n");
+    uint8_t a[32], b[32];
+    for (int i = 0; i < 32; i++) a[i] = b[i] = (uint8_t)(i * 7);
+    CHECK(mydb_timingsafe_bcmp(a, b, 32) == 0, "equal buffers");
+    CHECK(mydb_timingsafe_bcmp(a, b, 0) == 0, "zero length is equal");
+    b[0] ^= 1;
+    CHECK(mydb_timingsafe_bcmp(a, b, 32) != 0, "differs in the first byte");
+    b[0] ^= 1; b[31] ^= 0x80;
+    CHECK(mydb_timingsafe_bcmp(a, b, 32) != 0, "differs in the last byte");
+    CHECK(mydb_timingsafe_bcmp(a, b, 31) == 0, "difference past n is ignored");
+}
+
+
 int main(void)
 {
     printf("=== test_crypto ===\n");
@@ -191,6 +206,8 @@ int main(void)
 
     test_random_salt_nonzero();
     test_random_salt_changes();
+
+    test_timingsafe_bcmp();
 
     printf("\n%d/%d tests passed\n", tests_passed, tests_run);
     return (tests_passed == tests_run) ? 0 : 1;

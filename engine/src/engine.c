@@ -137,10 +137,16 @@ static PartitionCtx *engine_find_partition(EngineState *eng, uint32_t pid)
     return NULL;
 }
 
+/* The PartitionCtx for connection `c`, or NULL if it has none. */
+static PartitionCtx *conn_partition(EngineState *eng, const Connection *c)
+{
+    return engine_find_partition(eng, c->partition_id);
+}
+
 /* The PartitionCtx for the current connection, or NULL if it has none. */
 static PartitionCtx *cur_partition(EngineState *eng)
 {
-    return engine_find_partition(eng, cur_conn(eng)->partition_id);
+    return conn_partition(eng, cur_conn(eng));
 }
 
 /* Get-or-load the PartitionCtx for (pid, path) and add one reference.
@@ -407,7 +413,7 @@ static int session_open(EngineState *eng, UserSlot *u,
                         const char *username, int *conn_id_out)
 {
     int slot = conn_alloc(eng);
-    if (slot < 0) return MYDB_ERR;      /* connection pool full */
+    if (slot < 0) return MYDB_ERR_FULL; /* connection pool full */
 
     /* Acquire the partition runtime context — only if the user owns one.
      * Analyst accounts (no owned partition) still get a slot; their
@@ -526,6 +532,52 @@ int engine_login_response(EngineState *eng, const char *username,
     return session_open(eng, &u, username, conn_id_out);
 }
 
+/* PostgreSQL-protocol logins (declared in engine.h). */
+int engine_login_trusted(EngineState *eng, const char *username,
+                         int *conn_id_out)
+{
+    if (!eng || !username || !conn_id_out) return MYDB_ERR;
+    *conn_id_out = -1;
+
+    UserSlot u;
+    int rc = users_find_by_name(&eng->system_schema.users, username, &u);
+    if (rc != MYDB_OK) return rc;        /* MYDB_ERR_NOT_FOUND on miss */
+    if (!u.is_active) return MYDB_ERR_PERM;
+
+    return session_open(eng, &u, username, conn_id_out);
+}
+
+int engine_login_password(EngineState *eng, const char *username,
+                          const char *password, int *conn_id_out)
+{
+    if (!eng || !username || !password || !conn_id_out) return MYDB_ERR;
+    *conn_id_out = -1;
+
+    size_t pw_len = strlen(password);
+    if (pw_len == 0 || pw_len > ENGINE_MAX_PASSWORD_LEN) return MYDB_ERR_PERM;
+
+    UserSlot u;
+    int rc = users_find_by_name(&eng->system_schema.users, username, &u);
+    if (rc != MYDB_OK && rc != MYDB_ERR_NOT_FOUND) return rc;
+    int known = (rc == MYDB_OK);
+
+    /* Do the same work whether or not the user exists, so the time taken
+     * does not tell an attacker which usernames are real. */
+    static const uint8_t no_salt[SALT_LEN]         = {0};
+    static const uint8_t no_hash[SHA256_DIGEST_LEN] = {0};
+    uint8_t computed[SHA256_DIGEST_LEN];
+    crypto_hash_password(password, known ? u.password_salt : no_salt, computed);
+    int differs = mydb_timingsafe_bcmp(
+        computed, known ? u.password_hash : no_hash, SHA256_DIGEST_LEN);
+    explicit_bzero(computed, sizeof(computed));
+
+    if (!known)       return MYDB_ERR_NOT_FOUND;
+    if (differs)      return MYDB_ERR_PERM;
+    if (!u.is_active) return MYDB_ERR_PERM;
+
+    return session_open(eng, &u, username, conn_id_out);
+}
+
 /* Close a network session: roll back any open transaction, drop the
  * connection's reference on its partition (flush + evict at n_refs 0), and
  * free the slot.  Called by the server on QUIT or client disconnect. */
@@ -562,16 +614,17 @@ int engine_logout(EngineState *eng, int conn_id)
  *  Called by DROP DATABASE when the user drops their active database.
  * ==================================================================== */
 
-int engine_deactivate_schema(EngineState *eng)
+int engine_deactivate_schema(EngineState *eng, int conn_id)
 {
     if (!eng) return MYDB_OK;
-    Connection *c = cur_conn(eng);
+    Connection *c = conn_at(eng, conn_id);
+    if (!c) return MYDB_ERR_PERM;
     if (!c->schema_active) return MYDB_OK;             /* nothing to do */
 
     /* Clear the active-schema marker on the connection's partition.  Cache 2
      * entries stay open; partition state (logged_in, partition_open) is left
      * intact — the user stays logged in. */
-    PartitionCtx *part = cur_partition(eng);
+    PartitionCtx *part = conn_partition(eng, c);
     if (part && pctx_deactivate_schema(part) != MYDB_OK)
         return MYDB_ERR;
 
@@ -585,17 +638,17 @@ int engine_deactivate_schema(EngineState *eng)
  *  USE schema_name
  * ==================================================================== */
 
-int engine_use_schema(EngineState *eng, const char *schema_name)
+int engine_use_schema(EngineState *eng, int conn_id, const char *schema_name)
 {
     if (!eng || !schema_name)   return MYDB_ERR;
-    Connection *c = cur_conn(eng);
-    if (!c->logged_in)          return MYDB_ERR_PERM;
+    Connection *c = conn_at(eng, conn_id);
+    if (!c)                     return MYDB_ERR_PERM;
     if (schema_name[0] == '\0') return MYDB_ERR;
 
     /* Deactivate any currently active schema on the connection's partition
      * (clears the active marker; Cache 2 entries stay open). */
     if (c->schema_active) {
-        PartitionCtx *old = cur_partition(eng);
+        PartitionCtx *old = conn_partition(eng, c);
         if (old) pctx_deactivate_schema(old);
         c->schema_active = 0;
         c->current_schema_name[0] = '\0';
@@ -606,7 +659,7 @@ int engine_use_schema(EngineState *eng, const char *schema_name)
 
     if (c->partition_open) {
         /* Owner path: the partition was acquired at login. */
-        part = cur_partition(eng);
+        part = conn_partition(eng, c);
         if (!part) return MYDB_ERR;
 
         /* Schema must exist in the user's own catalog. */
@@ -675,11 +728,11 @@ int engine_use_schema(EngineState *eng, const char *schema_name)
  *  Authorization
  * ==================================================================== */
 
-int engine_check_access(EngineState *eng, int write_required)
+int engine_check_access(EngineState *eng, int conn_id, int write_required)
 {
     if (!eng) return MYDB_ERR_PERM;
-    Connection *c = cur_conn(eng);
-    if (!c->logged_in || !c->schema_active)
+    Connection *c = conn_at(eng, conn_id);
+    if (!c || !c->schema_active)
         return MYDB_ERR_PERM;
 
     /* Owner of the active partition has full access. */
@@ -703,14 +756,14 @@ int engine_check_access(EngineState *eng, int write_required)
  *  Read-only metadata accessors (parser + execution engine)
  * ==================================================================== */
 
-const RelationDef *engine_find_relation(EngineState *eng,
+const RelationDef *engine_find_relation(EngineState *eng, int conn_id,
                                         const char *relation_name)
 {
     if (!eng || !relation_name)       return NULL;
-    Connection *c = cur_conn(eng);
-    if (!c->schema_active)            return NULL;
+    Connection *c = conn_at(eng, conn_id);
+    if (!c || !c->schema_active)      return NULL;
     /* Delegate to partition_manager — it owns the active SchemaFile. */
-    return pm_find_relation_const(cur_partition(eng), relation_name);
+    return pm_find_relation_const(conn_partition(eng, c), relation_name);
 }
 
 
@@ -785,15 +838,15 @@ static int partition_path_unique(const DatabaseFile *db, const char *path)
     return 0;
 }
 
-int engine_create_user(EngineState *eng,
+int engine_create_user(EngineState *eng, int conn_id,
                        const char  *username,
                        const char  *password,
                        const char  *partition_name,
                        uint64_t     quota_bytes)
 {
     if (!eng || !username || !password) return MYDB_ERR;
-    Connection *c = cur_conn(eng);
-    if (!c->logged_in)                 return MYDB_ERR_PERM;
+    Connection *c = conn_at(eng, conn_id);
+    if (!c)                            return MYDB_ERR_PERM;
     /* Only root (user_id == 1) may create users. */
     if (c->user_id != 1)               return MYDB_ERR_PERM;
 
@@ -863,11 +916,11 @@ int engine_create_user(EngineState *eng,
     return MYDB_OK;
 }
 
-int engine_drop_user(EngineState *eng, const char *username)
+int engine_drop_user(EngineState *eng, int conn_id, const char *username)
 {
     if (!eng || !username)     return MYDB_ERR;
-    Connection *c = cur_conn(eng);
-    if (!c->logged_in)         return MYDB_ERR_PERM;
+    Connection *c = conn_at(eng, conn_id);
+    if (!c)                    return MYDB_ERR_PERM;
     /* Only root may drop users. */
     if (c->user_id != 1)       return MYDB_ERR_PERM;
     /* Cannot drop root itself. */
@@ -914,13 +967,13 @@ int engine_drop_user(EngineState *eng, const char *username)
     return users_delete(&eng->system_schema.users, target.user_id);
 }
 
-int engine_alter_user_password(EngineState *eng,
+int engine_alter_user_password(EngineState *eng, int conn_id,
                                const char  *username,
                                const char  *new_password)
 {
     if (!eng || !username || !new_password) return MYDB_ERR;
-    Connection *c = cur_conn(eng);
-    if (!c->logged_in)                      return MYDB_ERR_PERM;
+    Connection *c = conn_at(eng, conn_id);
+    if (!c)                                 return MYDB_ERR_PERM;
     /* Phase 1: only root may alter any user's password. */
     if (c->user_id != 1)                    return MYDB_ERR_PERM;
 
@@ -932,13 +985,13 @@ int engine_alter_user_password(EngineState *eng,
     return users_update(&eng->system_schema.users, &u);
 }
 
-int engine_alter_user_quota(EngineState *eng,
+int engine_alter_user_quota(EngineState *eng, int conn_id,
                             const char  *username,
                             uint64_t     new_quota_bytes)
 {
     if (!eng || !username) return MYDB_ERR;
-    Connection *c = cur_conn(eng);
-    if (!c->logged_in)     return MYDB_ERR_PERM;
+    Connection *c = conn_at(eng, conn_id);
+    if (!c)                return MYDB_ERR_PERM;
     /* Phase 1: only root may alter quotas. */
     if (c->user_id != 1)   return MYDB_ERR_PERM;
 
@@ -973,7 +1026,7 @@ int engine_alter_user_quota(EngineState *eng,
 
     /* If this is the currently logged-in user's own catalog, keep the
      * in-memory copy (inside its PartitionCtx's PB[0]) consistent. */
-    PartitionCtx *self_part = cur_partition(eng);
+    PartitionCtx *self_part = conn_partition(eng, c);
     if (u.user_id == c->user_id && c->partition_open && self_part) {
         Catalog *self_cat = pctx_catalog(self_part);
         if (self_cat) self_cat->header.quota_bytes = new_quota_bytes;
@@ -1031,6 +1084,7 @@ int engine_execute_sql(EngineState *eng, int conn_id, const char *sql,
     ectx.engine    = eng;
     ectx.partition = part;
     ectx.conn      = c;
+    ectx.conn_id   = conn_id;
     ectx.stats     = c->schema_active
                      ? sb_get(&eng->stats_buf, c->partition_id,
                               c->current_schema_name)
