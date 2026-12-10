@@ -68,8 +68,7 @@ static int is_now_sentinel(const ColumnDef *col)
     return 0;
 }
 
-int exec_insert(ExecContext *ectx, const InsertStatement *s,
-                char *, size_t)
+int exec_insert(ExecContext *ectx, const InsertStatement *s)
 {
     REQUIRE_LOGIN(ectx);
     REQUIRE_SCHEMA(ectx);
@@ -275,8 +274,7 @@ int exec_insert(ExecContext *ectx, const InsertStatement *s,
  * ====================================================================== */
 
 int exec_update(ExecContext *ectx,
-                const UpdateStatement *s,
-                char *, size_t)
+                const UpdateStatement *s)
 {
     REQUIRE_LOGIN(ectx);
     REQUIRE_SCHEMA(ectx);
@@ -478,8 +476,7 @@ static int delete_collected(ExecContext *ectx, const DeleteStatement *s,
 }
 
 int exec_delete(ExecContext *ectx,
-                const DeleteStatement *s,
-                char *, size_t)
+                const DeleteStatement *s)
 {
     REQUIRE_LOGIN(ectx);
     REQUIRE_SCHEMA(ectx);

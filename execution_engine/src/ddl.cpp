@@ -48,8 +48,7 @@ static int str_to_datatype(const char *s)
  * ====================================================================== */
 
 int exec_create_database(ExecContext *ectx,
-                         const CreateDatabaseStatement *s,
-                         char *, size_t)
+                         const CreateDatabaseStatement *s)
 {
     REQUIRE_LOGIN(ectx);
     REQUIRE_PARTITION(ectx);
@@ -71,8 +70,7 @@ int exec_create_database(ExecContext *ectx,
  * ====================================================================== */
 
 int exec_drop_database(ExecContext *ectx,
-                       const DropDatabaseStatement *s,
-                       char *, size_t)
+                       const DropDatabaseStatement *s)
 {
     REQUIRE_LOGIN(ectx);
     REQUIRE_PARTITION(ectx);
@@ -112,8 +110,7 @@ int exec_drop_database(ExecContext *ectx,
  * ====================================================================== */
 
 int exec_disconnect(ExecContext *ectx,
-                    const DisconnectStatement * /*s*/,
-                    char *, size_t)
+                    const DisconnectStatement * /*s*/)
 {
     REQUIRE_LOGIN(ectx);
 
@@ -145,8 +142,7 @@ int exec_disconnect(ExecContext *ectx,
  * USE
  * ====================================================================== */
 
-int exec_use(ExecContext *ectx, const UseStatement *s,
-             char *, size_t)
+int exec_use(ExecContext *ectx, const UseStatement *s)
 {
     REQUIRE_LOGIN(ectx);
 
@@ -182,8 +178,7 @@ int exec_use(ExecContext *ectx, const UseStatement *s,
  * CREATE TABLE
  * ====================================================================== */
 
-int exec_create_table(ExecContext *ectx, const CreateTableStatement *s,
-                      char *, size_t)
+int exec_create_table(ExecContext *ectx, const CreateTableStatement *s)
 {
     REQUIRE_LOGIN(ectx);
     REQUIRE_SCHEMA(ectx);
@@ -413,8 +408,7 @@ int exec_create_table(ExecContext *ectx, const CreateTableStatement *s,
  * CREATE INDEX
  * ====================================================================== */
 
-int exec_create_index(ExecContext *ectx, const CreateIndexStatement *s,
-                      char *, size_t)
+int exec_create_index(ExecContext *ectx, const CreateIndexStatement *s)
 {
     REQUIRE_LOGIN(ectx);
     REQUIRE_SCHEMA(ectx);
@@ -471,8 +465,7 @@ int exec_create_index(ExecContext *ectx, const CreateIndexStatement *s,
  * DROP TABLE
  * ====================================================================== */
 
-int exec_drop_table(ExecContext *ectx, const DropTableStatement *s,
-                    char *, size_t)
+int exec_drop_table(ExecContext *ectx, const DropTableStatement *s)
 {
     REQUIRE_LOGIN(ectx);
     REQUIRE_SCHEMA(ectx);
@@ -505,8 +498,7 @@ int exec_drop_table(ExecContext *ectx, const DropTableStatement *s,
  * ====================================================================== */
 
 int exec_show_tables(ExecContext *ectx,
-                     const ShowTablesStatement * /*s*/,
-                     char *, size_t)
+                     const ShowTablesStatement * /*s*/)
 {
     REQUIRE_LOGIN(ectx);
     REQUIRE_SCHEMA(ectx);
@@ -531,8 +523,7 @@ int exec_show_tables(ExecContext *ectx,
  * ====================================================================== */
 
 int exec_show_databases(ExecContext *ectx,
-                        const ShowDatabasesStatement * /*s*/,
-                        char *, size_t)
+                        const ShowDatabasesStatement * /*s*/)
 {
     REQUIRE_LOGIN(ectx);
     REQUIRE_PARTITION(ectx);
@@ -557,8 +548,7 @@ static void fmt_datetime_ts(uint64_t dt, char *buf, size_t cap);
  * ====================================================================== */
 
 int exec_database(ExecContext *ectx,
-                  const DatabaseStatement * /*s*/,
-                  char *, size_t)
+                  const DatabaseStatement * /*s*/)
 {
     REQUIRE_LOGIN(ectx);
 
@@ -582,8 +572,7 @@ int exec_database(ExecContext *ectx,
  * ====================================================================== */
 
 int exec_show_users(ExecContext *ectx,
-                    const ShowUsersStatement * /*s*/,
-                    char *, size_t)
+                    const ShowUsersStatement * /*s*/)
 {
     REQUIRE_LOGIN(ectx);
 
@@ -622,8 +611,7 @@ int exec_show_users(ExecContext *ectx,
  * ====================================================================== */
 
 int exec_show_grants(ExecContext *ectx,
-                     const ShowGrantsStatement *s,
-                     char *, size_t)
+                     const ShowGrantsStatement *s)
 {
     REQUIRE_LOGIN(ectx);
 
@@ -682,8 +670,7 @@ int exec_show_grants(ExecContext *ectx,
  * ANALYZE TABLE
  * ====================================================================== */
 
-int exec_analyze_table(ExecContext *ectx, const AnalyzeTableStatement *s,
-                       char *, size_t)
+int exec_analyze_table(ExecContext *ectx, const AnalyzeTableStatement *s)
 {
     REQUIRE_LOGIN(ectx);
     REQUIRE_SCHEMA(ectx);
@@ -904,8 +891,7 @@ static void fmt_stat_numeric(int64_t v, const ColumnDef *col, char *buf, size_t 
 }
 
 int exec_describe_table(ExecContext *ectx,
-                        const DescribeTableStatement *s,
-                        char *, size_t)
+                        const DescribeTableStatement *s)
 {
     REQUIRE_LOGIN(ectx);
     REQUIRE_SCHEMA(ectx);
@@ -1077,8 +1063,7 @@ int exec_describe_table(ExecContext *ectx,
  * ====================================================================== */
 
 int exec_describe_schema(ExecContext *ectx,
-                         const DescribeSchemaStatement * /*s*/,
-                         char *, size_t)
+                         const DescribeSchemaStatement * /*s*/)
 {
     REQUIRE_LOGIN(ectx);
     REQUIRE_PARTITION(ectx);   /* analysts may not inspect schema metadata */
@@ -1168,8 +1153,7 @@ int exec_describe_schema(ExecContext *ectx,
  * ====================================================================== */
 
 int exec_describe_partition(ExecContext *ectx,
-                            const DescribePartitionStatement * /*s*/,
-                            char *, size_t)
+                            const DescribePartitionStatement * /*s*/)
 {
     REQUIRE_LOGIN(ectx);
     REQUIRE_PARTITION(ectx);   /* analysts may not inspect partition metadata */
@@ -1275,8 +1259,7 @@ static int parse_quota_str(const std::string &s, uint64_t *out_bytes)
  * ====================================================================== */
 
 int exec_create_user(ExecContext *ectx,
-                     const CreateUserStatement *s,
-                     char *, size_t)
+                     const CreateUserStatement *s)
 {
     REQUIRE_LOGIN(ectx);
 
@@ -1326,8 +1309,7 @@ int exec_create_user(ExecContext *ectx,
  * ====================================================================== */
 
 int exec_drop_user(ExecContext *ectx,
-                   const DropUserStatement *s,
-                   char *, size_t)
+                   const DropUserStatement *s)
 {
     REQUIRE_LOGIN(ectx);
 
@@ -1355,8 +1337,7 @@ int exec_drop_user(ExecContext *ectx,
  * ====================================================================== */
 
 int exec_alter_user(ExecContext *ectx,
-                    const AlterUserStatement *s,
-                    char *, size_t)
+                    const AlterUserStatement *s)
 {
     REQUIRE_LOGIN(ectx);
 

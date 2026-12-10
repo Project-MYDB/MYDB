@@ -1515,8 +1515,7 @@ static int exec_join_select(ExecContext *ectx, const SelectStatement *s)
  * exec_select — entry point
  * ====================================================================== */
 
-int exec_select(ExecContext *ectx, const SelectStatement *s,
-                char *, size_t)
+int exec_select(ExecContext *ectx, const SelectStatement *s)
 {
     REQUIRE_LOGIN(ectx);
     REQUIRE_SCHEMA(ectx);

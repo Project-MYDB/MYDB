@@ -24,8 +24,7 @@
  * .cpp file that includes ast_executor.hpp can read and test this flag. */
 bool g_in_explicit_txn = false;
 
-int exec_tcl(ExecContext *ectx, const TransactionStatement *s,
-             char *, size_t)
+int exec_tcl(ExecContext *ectx, const TransactionStatement *s)
 {
     int rc;
 

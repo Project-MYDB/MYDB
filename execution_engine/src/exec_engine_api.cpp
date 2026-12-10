@@ -31,7 +31,7 @@ extern "C" int exec_engine_execute_sink(ExecContext *ectx,
         sink->error(sink->ctx, MYDB_ERR, nullptr, "empty AST", nullptr);
         rc = MYDB_ERR;
     } else {
-        rc = exec_dispatch(ectx, node, nullptr, 0);
+        rc = exec_dispatch(ectx, node);
     }
     ectx->sink = nullptr;
     return rc;
