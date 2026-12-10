@@ -204,26 +204,6 @@ static int query(const char *sql)
     return service();
 }
 
-/* The text in the one DataRow of the reply, or NULL. */
-static const char *row_text(size_t *len)
-{
-    Msg m;
-    for (int i = 0; msg_at(i, &m); i++)
-        if (m.type == 'D') {
-            *len = ((size_t)m.body[2] << 24) | ((size_t)m.body[3] << 16) |
-                   ((size_t)m.body[4] << 8)  |  (size_t)m.body[5];
-            return (const char *)m.body + 6;
-        }
-    return NULL;
-}
-
-static int row_contains(const char *needle)
-{
-    size_t n;
-    const char *t = row_text(&n);
-    return t && memmem(t, n, needle, strlen(needle)) != NULL;
-}
-
 static int error_contains(const char *needle)
 {
     Msg m;
@@ -242,37 +222,87 @@ static void test_blank(void)
     CHECK(ok, "blank and semicolon-only strings: EmptyQueryResponse then Z");
 }
 
+/* The text of value `col` in the DataRow at message index `i`. */
+static int cell_is(int i, int col, const char *want)
+{
+    Msg m;
+    if (!msg_at(i, &m) || m.type != 'D') return 0;
+    const uint8_t *p = m.body + 2;
+    for (int c = 0; c <= col; c++) {
+        int32_t n = (int32_t)(((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+                              ((uint32_t)p[2] << 8) | (uint32_t)p[3]);
+        p += 4;
+        if (c == col) {
+            if (want == NULL) return n == -1;
+            return n == (int32_t)strlen(want) && memcmp(p, want, (size_t)n) == 0;
+        }
+        if (n > 0) p += n;
+    }
+    return 0;
+}
+
+/* Column `col` of RowDescription: its name and type OID. */
+static int column_is(int col, const char *name, int oid)
+{
+    Msg m;
+    if (!msg_at(0, &m) || m.type != 'T') return 0;
+    const uint8_t *p = m.body + 2;
+    for (int c = 0; c <= col; c++) {
+        const char *nm = (const char *)p;
+        p += strlen(nm) + 1;
+        int o = (int)(((uint32_t)p[6] << 24) | ((uint32_t)p[7] << 16) |
+                      ((uint32_t)p[8] << 8) | (uint32_t)p[9]);
+        if (c == col) return strcmp(nm, name) == 0 && o == oid;
+        p += 18;
+    }
+    return 0;
+}
+
+static int tag_is(const char *want)
+{
+    Msg m;
+    int n = msg_count();
+    for (int i = n - 1; i >= 0; i--)
+        if (msg_at(i, &m) && m.type == 'C') return strcmp((const char *)m.body, want) == 0;
+    return 0;
+}
+
 static void test_result(void)
 {
-    printf("\n[a result]\n");
-    CHECK(query("CREATE DATABASE shop;") == 0 && types_are("TDCZ"),
-          "CREATE DATABASE: T D C Z");
-
+    printf("\n[results]\n");
+    CHECK(query("CREATE DATABASE shop;") == 0 && types_are("CZ") &&
+          tag_is("CREATE SCHEMA"), "CREATE DATABASE: C CREATE SCHEMA, Z");
     Msg m;
-    CHECK(msg_at(0, &m) && m.type == 'T' && m.body[0] == 0 && m.body[1] == 1 &&
-          strcmp((const char *)m.body + 2, "result") == 0, "one column named result");
-    /* after the name: table OID(4) col(2) type(4) len(2) mod(4) fmt(2) = f[0..17] */
-    const uint8_t *f = m.body + 2 + 7;
-    CHECK(f[6] == 0 && f[7] == 0 && f[8] == 0 && f[9] == 25 &&
-          f[10] == 0xff && f[11] == 0xff &&
-          f[12] == 0xff && f[13] == 0xff && f[14] == 0xff && f[15] == 0xff &&
-          f[16] == 0 && f[17] == 0,
-          "type text (25), variable length, no typmod, text format");
-    size_t n = 0;
-    CHECK(row_text(&n) != NULL && n > 0, "the row holds MyDB's output");
-    CHECK(msg_at(2, &m) && m.type == 'C' &&
-          strcmp((const char *)m.body, "SELECT 1") == 0, "CommandComplete SELECT 1");
-    CHECK(msg_at(3, &m) && m.type == 'Z' && m.body[0] == 'I', "ReadyForQuery I");
+    CHECK(msg_at(1, &m) && m.type == 'Z' && m.body[0] == 'I', "ReadyForQuery I");
 
-    CHECK(query("SHOW DATABASES;") == 0 && types_are("TDCZ") && row_contains("shop"),
-          "SHOW DATABASES lists shop");
-    CHECK(query("USE shop;") == 0 && types_are("TDCZ"), "USE shop");
-    CHECK(query("CREATE TABLE t (id INT PRIMARY KEY, name VARCHAR(20));") == 0 &&
-          types_are("TDCZ"), "CREATE TABLE");
-    CHECK(query("INSERT INTO t VALUES (1, 'ann');") == 0 && types_are("TDCZ"),
-          "INSERT");
-    CHECK(query("SELECT * FROM t;") == 0 && types_are("TDCZ") && row_contains("ann"),
-          "SELECT returns the row's text");
+    CHECK(query("SHOW DATABASES;") == 0 && types_are("TDCZ") && tag_is("SHOW") &&
+          column_is(0, "Database", 25) && cell_is(1, 0, "shop"),
+          "SHOW DATABASES: T D C Z, a text column holding shop");
+    CHECK(query("USE shop;") == 0 && types_are("CZ") && tag_is("SET"), "USE shop: SET");
+    CHECK(query("CREATE TABLE t (id INT PRIMARY KEY, name VARCHAR(20), "
+                "price DECIMAL(8,2), ok BOOL, born DATE);") == 0 &&
+          types_are("CZ") && tag_is("CREATE TABLE"), "CREATE TABLE");
+    CHECK(query("INSERT INTO t VALUES (1, 'ann', 10.50, true, '2026-12-07');") == 0 &&
+          types_are("CZ") && tag_is("INSERT 0 1"), "INSERT 0 1");
+    CHECK(query("INSERT INTO t VALUES (2, 'bob', 0.05, false, NULL);") == 0 &&
+          tag_is("INSERT 0 1"), "INSERT with a NULL");
+    CHECK(query("UPDATE t SET name = 'bo' WHERE id = 2;") == 0 && tag_is("UPDATE 1"),
+          "UPDATE 1");
+
+    CHECK(query("SELECT * FROM t;") == 0 && types_are("TDDCZ") && tag_is("SELECT 2"),
+          "SELECT *: T D D C Z, SELECT 2");
+    CHECK(column_is(0, "id", 23) && column_is(1, "name", 1043) &&
+          column_is(2, "price", 1700) && column_is(3, "ok", 16) &&
+          column_is(4, "born", 1082), "column names and types: int4, varchar, numeric, bool, date");
+    CHECK(cell_is(1, 0, "1") && cell_is(1, 1, "ann") && cell_is(1, 2, "10.50") &&
+          cell_is(1, 3, "t") && cell_is(1, 4, "2026-12-07"),
+          "row 1 in PostgreSQL text format");
+    CHECK(cell_is(2, 3, "f") && cell_is(2, 4, NULL), "row 2: f, and a NULL date");
+    CHECK(query("SELECT COUNT(*) FROM t;") == 0 && column_is(0, "COUNT(*)", 20) &&
+          cell_is(1, 0, "2") && tag_is("SELECT 1"), "COUNT(*): int8");
+    CHECK(query("SELECT * FROM t WHERE id = 99;") == 0 && types_are("TCZ") &&
+          tag_is("SELECT 0"), "no rows: T, SELECT 0");
+    CHECK(query("DELETE FROM t WHERE id = 2;") == 0 && tag_is("DELETE 1"), "DELETE 1");
 }
 
 static void test_error(void)
@@ -291,6 +321,9 @@ static void test_error(void)
           error_contains("missing_table"), "unknown table names the table");
     CHECK(query("SHOW DATABASES;") == 0 && types_are("TDCZ"),
           "the connection works after an error");
+    CHECK(query("INSERT INTO t VALUES (1, 'dup', 1.00, true, NULL);") == 0 &&
+          types_are("EZ") && error_contains("duplicate"),
+          "a failed INSERT: E then Z, no C");
 }
 
 static void test_bad_message(void)

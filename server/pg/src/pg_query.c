@@ -2,13 +2,12 @@
 #include "pg_errcodes.h"
 #include "pg_io.h"
 #include "pg_msg.h"
+#include "pg_result_sink.h"
 #include "pg_protocol.h"
 
 #include "engine.h"
 
 #include <ctype.h>
-#include <stdlib.h>
-#include <string.h>
 
 int pg_send_ready(PgConn *pc, int fd)
 {
@@ -26,19 +25,6 @@ static int is_blank(const char *s)
     return 1;
 }
 
-/* The engine writes errors as "  Error: <text>"; keep just the text. */
-static const char *error_text(char *s)
-{
-    while (isspace((unsigned char)*s)) s++;
-    if (strncmp(s, "Error:", 6) == 0) {
-        s += 6;
-        while (isspace((unsigned char)*s)) s++;
-    }
-    size_t n = strlen(s);
-    while (n > 0 && isspace((unsigned char)s[n - 1])) s[--n] = '\0';
-    return n ? s : "statement failed";
-}
-
 int pg_query_run(PgConn *pc, int fd, struct EngineState *eng, const char *sql)
 {
     if (is_blank(sql)) {
@@ -46,23 +32,12 @@ int pg_query_run(PgConn *pc, int fd, struct EngineState *eng, const char *sql)
         return pg_send_ready(pc, fd);
     }
 
-    char *result = malloc(PG_MAX_QUERY_LEN + 1);
-    if (!result) {
-        pg_msg_error(&pc->out, "ERROR", SQLSTATE_INTERNAL_ERROR, "out of memory");
-        return pg_send_ready(pc, fd);
-    }
-    result[0] = '\0';
+    /* The result goes straight into PostgreSQL messages: T and D for a
+     * result set, C when the statement is done, or E if it failed. */
+    PgSink sink;
+    pg_sink_init(&sink, &pc->out, fd);
+    engine_execute_sql_sink(eng, pc->conn_id, sql, &sink.base);
 
-    int rc = engine_execute_sql(eng, pc->conn_id, sql, result,
-                                PG_MAX_QUERY_LEN + 1);
-    if (rc == MYDB_OK) {
-        pg_msg_row_description_text(&pc->out, "result");
-        pg_msg_data_row_text(&pc->out, result, strlen(result));
-        pg_msg_command_complete(&pc->out, "SELECT 1");
-    } else {
-        pg_msg_error(&pc->out, "ERROR", SQLSTATE_INTERNAL_ERROR,
-                     error_text(result));
-    }
-    free(result);
+    if (sink.failed) return -1;      /* the client's socket broke mid-result */
     return pg_send_ready(pc, fd);
 }
