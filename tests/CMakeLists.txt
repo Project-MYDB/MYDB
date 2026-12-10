@@ -183,6 +183,12 @@ target_link_libraries(test_pg_auth PRIVATE mydb_pgwire)
 add_test(NAME test_pg_auth COMMAND test_pg_auth)
 set_tests_properties(test_pg_auth PROPERTIES TIMEOUT 60)
 
+# pgwire: PgSink writes RowDescription / DataRow / CommandComplete.
+add_executable(test_pg_sink pgwire/test_pg_sink.c)
+target_link_libraries(test_pg_sink PRIVATE mydb_pgwire)
+add_test(NAME test_pg_sink COMMAND test_pg_sink)
+set_tests_properties(test_pg_sink PROPERTIES TIMEOUT 120)
+
 # pgwire: the Simple Query flow (text bridge) against a real engine.
 add_executable(test_pg_query pgwire/test_pg_query.c)
 target_link_libraries(test_pg_query PRIVATE mydb_pgwire)

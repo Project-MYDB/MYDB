@@ -562,7 +562,16 @@ int exec_database(ExecContext *ectx,
 {
     REQUIRE_LOGIN(ectx);
 
-    /* The MyDB client prints just the name (or the notice). */
+    /* A PostgreSQL client gets a one-row result (NULL when no schema is
+     * selected); the MyDB client prints just the name (or the notice). */
+    if (ectx->sink->pg_style) {
+        SinkTable tb(ectx);
+        tb.set_headers({"current_database"});
+        tb.add_row({ectx->conn->schema_active
+                        ? Cell(ectx->conn->current_schema_name) : Cell::Null()});
+        int src = tb.emit();
+        return src != MYDB_OK ? src : sink_end_rows(ectx, "SHOW");
+    }
     if (!ectx->conn->schema_active)
         return sink_ok(ectx, "SHOW", -1, "No database selected");
     return sink_ok(ectx, "SHOW", -1, "%s", ectx->conn->current_schema_name);
