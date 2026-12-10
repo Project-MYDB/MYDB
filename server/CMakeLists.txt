@@ -38,6 +38,7 @@ add_library(mydb_pgwire STATIC
     pg/src/pg_config.c
     pg/src/pg_io.c
     pg/src/pg_msg.c
+    pg/src/pg_query.c
     pg/src/pg_startup.c
 )
 target_include_directories(mydb_pgwire PUBLIC

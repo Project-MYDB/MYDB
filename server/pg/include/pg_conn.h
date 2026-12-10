@@ -48,6 +48,8 @@ typedef struct PgConn {
     int            is_local;       /* arrived on the Unix socket           */
     int            sent_ssl_reply; /* each answered at most once           */
     int            sent_gss_reply;
+    int            skip_to_sync;   /* extended message seen: ignore all
+                                      messages until Sync               */
     uint32_t       proto_version;  /* e.g. 0x00030000                      */
     char           user[MAX_USERNAME];
     char           database[PG_MAX_DBNAME];

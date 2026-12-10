@@ -164,3 +164,9 @@ add_executable(test_pg_auth pgwire/test_pg_auth.c)
 target_link_libraries(test_pg_auth PRIVATE mydb_pgwire)
 add_test(NAME test_pg_auth COMMAND test_pg_auth)
 set_tests_properties(test_pg_auth PROPERTIES TIMEOUT 60)
+
+# pgwire: the Simple Query flow (text bridge) against a real engine.
+add_executable(test_pg_query pgwire/test_pg_query.c)
+target_link_libraries(test_pg_query PRIVATE mydb_pgwire)
+add_test(NAME test_pg_query COMMAND test_pg_query)
+set_tests_properties(test_pg_query PROPERTIES TIMEOUT 60)

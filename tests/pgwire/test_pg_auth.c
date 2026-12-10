@@ -231,15 +231,14 @@ static void test_login(void)
     CHECK(msg_at(15, &m) && m.type == 'K' && m.len == 8 &&
           pc->cancel_pid == pc->conn_id + 1, "BackendKeyData");
 
-    /* Logged in: Query, Sync and Terminate. */
+    /* Logged in: Query, Sync, an extended message, Terminate. */
     send_msg('Q', "SELECT 1;", 10);
-    CHECK(service() == 0 && types_are("EZ") && last_is_error("0A000") == 0,
-          "Query: ErrorResponse then ReadyForQuery");
+    CHECK(service() == 0 && types_are("EZ"), "Query: reply ends with ReadyForQuery");
     send_msg('S', NULL, 0);
     CHECK(service() == 0 && types_are("Z"), "Sync: ReadyForQuery");
-    send_msg('H', NULL, 0);
-    CHECK(service() == -1 && last_is_fatal("0A000", "not supported yet"),
-          "an unsupported message ends the connection");
+    send_msg('z', NULL, 0);
+    CHECK(service() == -1 && last_is_fatal("0A000", "not supported"),
+          "an unknown message type ends the connection");
     close_conn();
 
     login(&CFG_PASSWORD, 1, USER, NULL, PASS);

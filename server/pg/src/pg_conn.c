@@ -4,6 +4,7 @@
 #include "pg_io.h"
 #include "pg_msg.h"
 #include "pg_protocol.h"
+#include "pg_query.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -118,16 +119,54 @@ static int service_startup(PgConn *pc, int fd, struct EngineState *eng)
     return pg_auth_start(pc, fd, eng);
 }
 
-static int send_ready(PgConn *pc, int fd)
+/* A Query message: read it, check it, run it. */
+static int service_query(PgConn *pc, int fd, struct EngineState *eng,
+                         uint32_t len)
 {
-    size_t at = pgbuf_begin(&pc->out, PqMsg_ReadyForQuery);
-    pgbuf_putbyte(&pc->out, 'I');
-    pgbuf_end(&pc->out, at);
-    return pg_flush(&pc->out, fd);
+    size_t n = len - 4;                    /* body: SQL and its NUL */
+    char *sql = malloc(n ? n : 1);
+    if (!sql) {
+        pg_conn_fatal(pc, fd, SQLSTATE_INTERNAL_ERROR, "out of memory");
+        return -1;
+    }
+    if (pg_read_exact(fd, sql, n) != 0) { free(sql); return -1; }
+
+    /* The string must end with a NUL and have no other. */
+    if (n < 1 || sql[n - 1] != '\0' || strlen(sql) != n - 1) {
+        free(sql);
+        pg_conn_fatal(pc, fd, SQLSTATE_PROTOCOL_VIOLATION,
+                      "invalid message format");
+        return -1;
+    }
+
+    int rc;
+    if (n - 1 > PG_MAX_QUERY_LEN) {
+        pg_msg_error(&pc->out, "ERROR", SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
+                     "query is too long (limit is 65535 bytes)");
+        rc = pg_send_ready(pc, fd);
+    } else {
+        rc = pg_query_run(pc, fd, eng, sql);
+    }
+    free(sql);
+    return rc;
 }
 
-/* One message from a logged-in client.  Queries are not run yet. */
-static int service_ready(PgConn *pc, int fd)
+/* The extended protocol is not written yet: the first message of that
+ * family gets an error, and the rest are ignored until Sync. */
+static int is_extended(uint8_t type)
+{
+    switch (type) {
+    case PqMsg_Parse: case PqMsg_Bind: case PqMsg_Describe:
+    case PqMsg_Execute: case PqMsg_Close: case PqMsg_Flush:
+    case PqMsg_FunctionCall:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/* One message from a logged-in client. */
+static int service_ready(PgConn *pc, int fd, struct EngineState *eng)
 {
     uint8_t  type;
     uint32_t len;
@@ -137,25 +176,30 @@ static int service_ready(PgConn *pc, int fd)
                       "invalid message length");
         return -1;
     }
-    if (pg_skip(fd, len - 4) != 0) return -1;
 
-    switch (type) {
-    case PqMsg_Terminate:
-        return -1;
+    if (type == PqMsg_Terminate) return -1;
 
-    case PqMsg_Query:
-        pg_msg_error(&pc->out, "ERROR", SQLSTATE_FEATURE_NOT_SUPPORTED,
-                     "MyDB does not run queries over the PostgreSQL protocol yet");
-        return send_ready(pc, fd);   /* every Query ends with ReadyForQuery */
-
-    case PqMsg_Sync:
-        return send_ready(pc, fd);
-
-    default:
-        pg_conn_fatal(pc, fd, SQLSTATE_FEATURE_NOT_SUPPORTED,
-                      "message type %d is not supported yet", type);
-        return -1;
+    if (type == PqMsg_Sync) {
+        if (pg_skip(fd, len - 4) != 0) return -1;
+        pc->skip_to_sync = 0;
+        return pg_send_ready(pc, fd);
     }
+
+    if (pc->skip_to_sync) return pg_skip(fd, len - 4);
+
+    if (type == PqMsg_Query) return service_query(pc, fd, eng, len);
+
+    if (is_extended(type)) {
+        if (pg_skip(fd, len - 4) != 0) return -1;
+        pc->skip_to_sync = 1;
+        pg_msg_error(&pc->out, "ERROR", SQLSTATE_FEATURE_NOT_SUPPORTED,
+                     "the extended query protocol is not supported yet");
+        return pg_flush(&pc->out, fd);
+    }
+
+    pg_conn_fatal(pc, fd, SQLSTATE_FEATURE_NOT_SUPPORTED,
+                  "message type %d is not supported", type);
+    return -1;
 }
 
 int pg_conn_service(PgConn *pc, int fd, struct EngineState *eng)
@@ -164,7 +208,7 @@ int pg_conn_service(PgConn *pc, int fd, struct EngineState *eng)
     switch (pc->state) {
     case PG_ST_STARTUP:       rc = service_startup(pc, fd, eng); break;
     case PG_ST_AUTH_PASSWORD: rc = pg_auth_password(pc, fd, eng); break;
-    case PG_ST_READY:         rc = service_ready(pc, fd); break;
+    case PG_ST_READY:         rc = service_ready(pc, fd, eng); break;
     case PG_ST_CLOSED:        break;
     }
     if (rc != 0) pc->state = PG_ST_CLOSED;
