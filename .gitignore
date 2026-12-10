@@ -36,3 +36,6 @@ Makefile
 # ── Query parser binary ────────────────────────────────────────────────
 query_parser/mydb
 memory/
+
+# clangd index
+.cache/
