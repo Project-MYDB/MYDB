@@ -35,11 +35,21 @@ extern "C" {
  * ------------------------------------------------------------------ */
 void format_error(int rc, char *out, size_t cap, const char *ctx);
 
+/* The same message without the "  Error: " prefix. */
+void format_error_message(int rc, char *out, size_t cap, const char *ctx);
+
 /* ------------------------------------------------------------------
  * value_to_str — format a Value as a human-readable std::string.
  * Returns "NULL" when v.is_null.
  * ------------------------------------------------------------------ */
 std::string value_to_str(const Value &v, const ColumnDef &col);
+
+/* ------------------------------------------------------------------
+ * pg_value_to_text — format a non-NULL Value the way PostgreSQL writes
+ * it in text format: ISO dates (YYYY-MM-DD), booleans t / f, and DECIMAL
+ * with its sign.  (NULL is never converted: the sink sends length -1.)
+ * ------------------------------------------------------------------ */
+std::string pg_value_to_text(const Value &v, const ColumnDef &col);
 
 /* ------------------------------------------------------------------
  * ResultBuf — safe append-only buffer for building result strings.

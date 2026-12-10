@@ -131,6 +131,24 @@ add_executable(test_insert execution_engine/test_insert.cpp)
 target_link_libraries(test_insert PRIVATE engine)
 add_test(NAME test_insert COMMAND test_insert)
 
+# The MyDB client's text output, byte for byte (recorded before the
+# executor was changed to send results to a ResultSink).
+add_executable(test_text_golden execution_engine/test_text_golden.cpp)
+target_link_libraries(test_text_golden PRIVATE engine)
+target_compile_definitions(test_text_golden PRIVATE
+    GOLDEN_FILE="${CMAKE_CURRENT_SOURCE_DIR}/execution_engine/golden/text_output.txt")
+add_test(NAME test_text_golden COMMAND test_text_golden)
+
+# TextSink: sink callbacks to the MyDB client's text.
+add_executable(test_text_sink execution_engine/test_text_sink.cpp)
+target_link_libraries(test_text_sink PRIVATE engine)
+add_test(NAME test_text_sink COMMAND test_text_sink)
+
+# What the executor sends to a ResultSink: columns, types, rows, tags.
+add_executable(test_result_sink execution_engine/test_result_sink.cpp)
+target_link_libraries(test_result_sink PRIVATE engine)
+add_test(NAME test_result_sink COMMAND test_result_sink)
+
 # Quota: used_bytes and num_pages follow the table file's real size,
 # also after a restart and on CREATE INDEX (review finding 4, 2026-12-01).
 add_executable(test_quota execution_engine/test_quota.cpp)

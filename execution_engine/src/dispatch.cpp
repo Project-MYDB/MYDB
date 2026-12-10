@@ -6,6 +6,7 @@
  */
 
 #include "ast_executor.hpp"
+#include "exec_sink.hpp"
 
 #include <cstdio>
 
@@ -123,7 +124,6 @@ int exec_dispatch(ExecContext *ectx, const ASTNode *node,
                                out, cap);
 
     default:
-        std::snprintf(out, cap, "unsupported statement type");
-        return MYDB_ERR;
+        return sink_errorf(ectx, MYDB_ERR, "unsupported statement type");
     }
 }

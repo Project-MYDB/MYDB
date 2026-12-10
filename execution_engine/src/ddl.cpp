@@ -12,6 +12,7 @@
 
 #include "ast_executor.hpp"
 #include "exec_internal.h"
+#include "exec_sink.hpp"
 #include "result_fmt.hpp"
 #include "value_cast.hpp"
 #include "stats.h"
@@ -48,7 +49,7 @@ static int str_to_datatype(const char *s)
 
 int exec_create_database(ExecContext *ectx,
                          const CreateDatabaseStatement *s,
-                         char *out, size_t cap)
+                         char *, size_t)
 {
     REQUIRE_LOGIN(ectx);
     REQUIRE_PARTITION(ectx);
@@ -56,14 +57,13 @@ int exec_create_database(ExecContext *ectx,
     int rc = pm_create_schema(ectx->partition, s->name.c_str());
     if (rc != MYDB_OK) {
         if (rc == MYDB_ERR_DUPLICATE)
-            snprintf(out, cap, "  Error: database '%s' already exists", s->name.c_str());
+            sink_errorf(ectx, rc, "database '%s' already exists", s->name.c_str());
         else
-            format_error(rc, out, cap, s->name.c_str());
+            sink_error_rc(ectx, rc, s->name.c_str());
         return rc;
     }
 
-    snprintf(out, cap, "OK  Database '%s' created", s->name.c_str());
-    return MYDB_OK;
+    return sink_ok(ectx, "CREATE SCHEMA", -1, "OK  Database '%s' created", s->name.c_str());
 }
 
 /* ======================================================================
@@ -72,7 +72,7 @@ int exec_create_database(ExecContext *ectx,
 
 int exec_drop_database(ExecContext *ectx,
                        const DropDatabaseStatement *s,
-                       char *out, size_t cap)
+                       char *, size_t)
 {
     REQUIRE_LOGIN(ectx);
     REQUIRE_PARTITION(ectx);
@@ -82,8 +82,7 @@ int exec_drop_database(ExecContext *ectx,
      * clearer message here. */
     if (ectx->conn->schema_active &&
         s->name == ectx->conn->current_schema_name) {
-        snprintf(out, cap,
-                 "  Error: cannot drop the currently active database '%s' "
+        sink_errorf(ectx, MYDB_ERR, "cannot drop the currently active database '%s' "
                  "— run USE <another_db> or disconnect first",
                  s->name.c_str());
         return MYDB_ERR;
@@ -91,11 +90,11 @@ int exec_drop_database(ExecContext *ectx,
 
     int rc = pm_drop_schema(ectx->partition, s->name.c_str());
     if (rc == MYDB_ERR_NOT_FOUND) {
-        snprintf(out, cap, "  Error: database '%s' does not exist", s->name.c_str());
+        sink_errorf(ectx, rc, "database '%s' does not exist", s->name.c_str());
         return rc;
     }
     if (rc != MYDB_OK) {
-        format_error(rc, out, cap, s->name.c_str());
+        sink_error_rc(ectx, rc, s->name.c_str());
         return rc;
     }
 
@@ -105,8 +104,7 @@ int exec_drop_database(ExecContext *ectx,
     sb_remove(&ectx->engine->stats_buf, ectx->conn->partition_id,
               s->name.c_str());
 
-    snprintf(out, cap, "OK  Database '%s' dropped", s->name.c_str());
-    return MYDB_OK;
+    return sink_ok(ectx, "DROP SCHEMA", -1, "OK  Database '%s' dropped", s->name.c_str());
 }
 
 /* ======================================================================
@@ -115,12 +113,12 @@ int exec_drop_database(ExecContext *ectx,
 
 int exec_disconnect(ExecContext *ectx,
                     const DisconnectStatement * /*s*/,
-                    char *out, size_t cap)
+                    char *, size_t)
 {
     REQUIRE_LOGIN(ectx);
 
     if (!ectx->conn->schema_active) {
-        snprintf(out, cap, "  Error: no active database — nothing to disconnect from");
+        sink_errorf(ectx, MYDB_ERR, "no active database — nothing to disconnect from");
         return MYDB_ERR;
     }
 
@@ -136,13 +134,11 @@ int exec_disconnect(ExecContext *ectx,
 
     int rc = engine_deactivate_schema(ectx->engine, ectx->conn_id);
     if (rc != MYDB_OK) {
-        snprintf(out, cap, "  Error: failed to disconnect from '%s'", prev);
+        sink_errorf(ectx, rc, "failed to disconnect from '%s'", prev);
         return rc;
     }
 
-    snprintf(out, cap,
-             "OK  Disconnected from '%s'  (no active database)", prev);
-    return MYDB_OK;
+    return sink_ok(ectx, "SET", -1, "OK  Disconnected from '%s'  (no active database)", prev);
 }
 
 /* ======================================================================
@@ -150,7 +146,7 @@ int exec_disconnect(ExecContext *ectx,
  * ====================================================================== */
 
 int exec_use(ExecContext *ectx, const UseStatement *s,
-             char *out, size_t cap)
+             char *, size_t)
 {
     REQUIRE_LOGIN(ectx);
 
@@ -175,12 +171,11 @@ int exec_use(ExecContext *ectx, const UseStatement *s,
     int rc = engine_use_schema(ectx->engine, ectx->conn_id,
                                 s->schema_name.c_str());
     if (rc != MYDB_OK) {
-        format_error(rc, out, cap, s->schema_name.c_str());
+        sink_error_rc(ectx, rc, s->schema_name.c_str());
         return rc;
     }
 
-    snprintf(out, cap, "OK  Database changed to '%s'", s->schema_name.c_str());
-    return MYDB_OK;
+    return sink_ok(ectx, "SET", -1, "OK  Database changed to '%s'", s->schema_name.c_str());
 }
 
 /* ======================================================================
@@ -188,17 +183,17 @@ int exec_use(ExecContext *ectx, const UseStatement *s,
  * ====================================================================== */
 
 int exec_create_table(ExecContext *ectx, const CreateTableStatement *s,
-                      char *out, size_t cap)
+                      char *, size_t)
 {
     REQUIRE_LOGIN(ectx);
     REQUIRE_SCHEMA(ectx);
 
     if (s->columns.empty()) {
-        snprintf(out, cap, "  Error: CREATE TABLE with no columns");
+        sink_errorf(ectx, MYDB_ERR, "CREATE TABLE with no columns");
         return MYDB_ERR;
     }
     if ((int)s->columns.size() > MAX_COLUMNS) {
-        snprintf(out, cap, "  Error: too many columns (max %d)", MAX_COLUMNS);
+        sink_errorf(ectx, MYDB_ERR, "too many columns (max %d)", MAX_COLUMNS);
         return MYDB_ERR;
     }
 
@@ -219,7 +214,7 @@ int exec_create_table(ExecContext *ectx, const CreateTableStatement *s,
         /* --- data type --- */
         int dt = str_to_datatype(ac.data_type.c_str());
         if (dt < 0) {
-            snprintf(out, cap, "  Error: unknown type '%s' for column '%s'",
+            sink_errorf(ectx, MYDB_ERR, "unknown type '%s' for column '%s'",
                      ac.data_type.c_str(), ac.name.c_str());
             return MYDB_ERR;
         }
@@ -242,8 +237,7 @@ int exec_create_table(ExecContext *ectx, const CreateTableStatement *s,
         /* track which column is the primary key */
         if (ac.is_primary_key) {
             if (pk_idx >= 0) {
-                snprintf(out, cap,
-                         "  Error: table '%s' has more than one PRIMARY KEY",
+                sink_errorf(ectx, MYDB_ERR, "table '%s' has more than one PRIMARY KEY",
                          s->table_name.c_str());
                 return MYDB_ERR;
             }
@@ -272,8 +266,7 @@ int exec_create_table(ExecContext *ectx, const CreateTableStatement *s,
              */
             if (ac.default_text == "NOW" || ac.default_text == "NOW()") {
                 if (cd.type != TYPE_DATETIME) {
-                    snprintf(out, cap,
-                             "  Error: DEFAULT NOW is only valid for DATETIME columns"
+                    sink_errorf(ectx, MYDB_ERR, "DEFAULT NOW is only valid for DATETIME columns"
                              " (column '%s')", ac.name.c_str());
                     return MYDB_ERR;
                 }
@@ -284,13 +277,11 @@ int exec_create_table(ExecContext *ectx, const CreateTableStatement *s,
                 /* Reject literals whose text cannot be parsed as the column's type. */
                 if (!validate_literal(ac.default_text, cd)) {
                     if (cd.type == TYPE_INT)
-                        snprintf(out, cap,
-                                 "  Error: DEFAULT value '%s' is out of range for column '%s'"
+                        sink_errorf(ectx, MYDB_ERR, "DEFAULT value '%s' is out of range for column '%s'"
                                  " (INT is 32-bit signed: -2147483648 to 2147483647)",
                                  ac.default_text.c_str(), ac.name.c_str());
                     else
-                        snprintf(out, cap,
-                                 "  Error: DEFAULT value '%s' is not valid for column '%s' (%s)",
+                        sink_errorf(ectx, MYDB_ERR, "DEFAULT value '%s' is not valid for column '%s' (%s)",
                                  ac.default_text.c_str(), ac.name.c_str(),
                                  ac.data_type.c_str());
                     return MYDB_ERR;
@@ -302,8 +293,7 @@ int exec_create_table(ExecContext *ectx, const CreateTableStatement *s,
 
     /* every table must have exactly one primary key */
     if (pk_idx < 0) {
-        snprintf(out, cap,
-                 "  Error: table '%s' has no PRIMARY KEY — "
+        sink_errorf(ectx, MYDB_ERR, "table '%s' has no PRIMARY KEY — "
                  "every table must declare a PRIMARY KEY column",
                  s->table_name.c_str());
         return MYDB_ERR;
@@ -329,8 +319,7 @@ int exec_create_table(ExecContext *ectx, const CreateTableStatement *s,
         /* Include if UNIQUE or explicitly INDEXED */
         if (!rel.columns[i].is_unique && !ac.is_indexed) continue;
         if (rel.num_secondary_indexes >= MAX_SECONDARY_IDX) {
-            snprintf(out, cap,
-                     "  Error: too many indexed columns (max %d secondary indexes)",
+            sink_errorf(ectx, MYDB_ERR, "too many indexed columns (max %d secondary indexes)",
                      MAX_SECONDARY_IDX);
             return MYDB_ERR;
         }
@@ -341,8 +330,7 @@ int exec_create_table(ExecContext *ectx, const CreateTableStatement *s,
     rel.num_foreign_keys = 0;
     for (const auto &fk : s->foreign_keys) {
         if (rel.num_foreign_keys >= MAX_FOREIGN_KEYS) {
-            snprintf(out, cap,
-                     "  Error: too many FOREIGN KEY constraints (max %d)",
+            sink_errorf(ectx, MYDB_ERR, "too many FOREIGN KEY constraints (max %d)",
                      MAX_FOREIGN_KEYS);
             return MYDB_ERR;
         }
@@ -356,8 +344,7 @@ int exec_create_table(ExecContext *ectx, const CreateTableStatement *s,
             }
         }
         if (fk_col_idx < 0) {
-            snprintf(out, cap,
-                     "  Error: FOREIGN KEY column '%s' does not exist in table '%s'",
+            sink_errorf(ectx, MYDB_ERR_NOT_FOUND, "FOREIGN KEY column '%s' does not exist in table '%s'",
                      fk.column_name.c_str(), s->table_name.c_str());
             return MYDB_ERR_NOT_FOUND;
         }
@@ -367,8 +354,7 @@ int exec_create_table(ExecContext *ectx, const CreateTableStatement *s,
                                      pm_find_relation_const(ectx->partition, fk.ref_table.c_str()));
         const RelationDef *ref_rel = ref_rel_guard.get();
         if (!ref_rel) {
-            snprintf(out, cap,
-                     "  Error: FOREIGN KEY references unknown table '%s'",
+            sink_errorf(ectx, MYDB_ERR_NOT_FOUND, "FOREIGN KEY references unknown table '%s'",
                      fk.ref_table.c_str());
             return MYDB_ERR_NOT_FOUND;
         }
@@ -382,16 +368,14 @@ int exec_create_table(ExecContext *ectx, const CreateTableStatement *s,
             }
         }
         if (ref_col_idx < 0) {
-            snprintf(out, cap,
-                     "  Error: FOREIGN KEY references unknown column '%s' in table '%s'",
+            sink_errorf(ectx, MYDB_ERR_NOT_FOUND, "FOREIGN KEY references unknown column '%s' in table '%s'",
                      fk.ref_column.c_str(), fk.ref_table.c_str());
             return MYDB_ERR_NOT_FOUND;
         }
 
         /* (4) Data types must be compatible (same base type). */
         if (rel.columns[fk_col_idx].type != ref_rel->columns[ref_col_idx].type) {
-            snprintf(out, cap,
-                     "  Error: FOREIGN KEY type mismatch — '%s.%s' and '%s.%s' have different types",
+            sink_errorf(ectx, MYDB_ERR, "FOREIGN KEY type mismatch — '%s.%s' and '%s.%s' have different types",
                      s->table_name.c_str(), fk.column_name.c_str(),
                      fk.ref_table.c_str(),  fk.ref_column.c_str());
             return MYDB_ERR;
@@ -415,15 +399,14 @@ int exec_create_table(ExecContext *ectx, const CreateTableStatement *s,
     int rc = pm_create_table(ectx->partition, &rel);
     if (rc != MYDB_OK) {
         if (rc == MYDB_ERR_DUPLICATE)
-            snprintf(out, cap, "  Error: table '%s' already exists",
+            sink_errorf(ectx, rc, "table '%s' already exists",
                      s->table_name.c_str());
         else
-            format_error(rc, out, cap, s->table_name.c_str());
+            sink_error_rc(ectx, rc, s->table_name.c_str());
         return rc;
     }
 
-    snprintf(out, cap, "OK  Table '%s' created", s->table_name.c_str());
-    return MYDB_OK;
+    return sink_ok(ectx, "CREATE TABLE", -1, "OK  Table '%s' created", s->table_name.c_str());
 }
 
 /* ======================================================================
@@ -431,7 +414,7 @@ int exec_create_table(ExecContext *ectx, const CreateTableStatement *s,
  * ====================================================================== */
 
 int exec_create_index(ExecContext *ectx, const CreateIndexStatement *s,
-                      char *out, size_t cap)
+                      char *, size_t)
 {
     REQUIRE_LOGIN(ectx);
     REQUIRE_SCHEMA(ectx);
@@ -441,7 +424,7 @@ int exec_create_index(ExecContext *ectx, const CreateIndexStatement *s,
                              pm_find_relation_const(ectx->partition, s->table_name.c_str()));
     const RelationDef *rel = rel_guard.get();
     if (!rel) {
-        snprintf(out, cap, "  Error: table '%s' does not exist",
+        sink_errorf(ectx, MYDB_ERR_NOT_FOUND, "table '%s' does not exist",
                  s->table_name.c_str());
         return MYDB_ERR_NOT_FOUND;
     }
@@ -455,15 +438,14 @@ int exec_create_index(ExecContext *ectx, const CreateIndexStatement *s,
         }
     }
     if (col_idx < 0) {
-        snprintf(out, cap, "  Error: column '%s' not found in table '%s'",
+        sink_errorf(ectx, MYDB_ERR_NOT_FOUND, "column '%s' not found in table '%s'",
                  s->column_name.c_str(), s->table_name.c_str());
         return MYDB_ERR_NOT_FOUND;
     }
 
     /* Cannot index the primary key column — it is already the clustered index */
     if (col_idx == rel->pk_col_idx) {
-        snprintf(out, cap,
-                 "  Error: column '%s' is the PRIMARY KEY — already indexed",
+        sink_errorf(ectx, MYDB_ERR, "column '%s' is the PRIMARY KEY — already indexed",
                  s->column_name.c_str());
         return MYDB_ERR;
     }
@@ -471,21 +453,18 @@ int exec_create_index(ExecContext *ectx, const CreateIndexStatement *s,
     int rc = pm_add_index(ectx->partition, (RelationDef *)rel, col_idx);
     if (rc != MYDB_OK) {
         if (rc == MYDB_ERR_DUPLICATE)
-            snprintf(out, cap,
-                     "  Error: column '%s' already has a secondary index",
+            sink_errorf(ectx, rc, "column '%s' already has a secondary index",
                      s->column_name.c_str());
         else if (rc == MYDB_ERR_FULL)
-            snprintf(out, cap,
-                     "  Error: too many indexes on table '%s' (max %d)",
+            sink_errorf(ectx, rc, "too many indexes on table '%s' (max %d)",
                      s->table_name.c_str(), MAX_SECONDARY_IDX);
         else
-            format_error(rc, out, cap, s->table_name.c_str());
+            sink_error_rc(ectx, rc, s->table_name.c_str());
         return rc;
     }
 
-    snprintf(out, cap, "OK  Index created on '%s'('%s')",
+    return sink_ok(ectx, "CREATE INDEX", -1, "OK  Index created on '%s'('%s')",
              s->table_name.c_str(), s->column_name.c_str());
-    return MYDB_OK;
 }
 
 /* ======================================================================
@@ -493,7 +472,7 @@ int exec_create_index(ExecContext *ectx, const CreateIndexStatement *s,
  * ====================================================================== */
 
 int exec_drop_table(ExecContext *ectx, const DropTableStatement *s,
-                    char *out, size_t cap)
+                    char *, size_t)
 {
     REQUIRE_LOGIN(ectx);
     REQUIRE_SCHEMA(ectx);
@@ -502,7 +481,7 @@ int exec_drop_table(ExecContext *ectx, const DropTableStatement *s,
                              pm_find_relation_const(ectx->partition, s->table_name.c_str()));
     const RelationDef *rel = rel_guard.get();
     if (!rel) {
-        snprintf(out, cap, "  Error: table '%s' does not exist",
+        sink_errorf(ectx, MYDB_ERR_NOT_FOUND, "table '%s' does not exist",
                  s->table_name.c_str());
         return MYDB_ERR_NOT_FOUND;
     }
@@ -514,12 +493,11 @@ int exec_drop_table(ExecContext *ectx, const DropTableStatement *s,
      */
     int rc = pm_drop_table(ectx->partition, (RelationDef *)rel);
     if (rc != MYDB_OK) {
-        format_error(rc, out, cap, s->table_name.c_str());
+        sink_error_rc(ectx, rc, s->table_name.c_str());
         return rc;
     }
 
-    snprintf(out, cap, "OK  Table '%s' dropped", s->table_name.c_str());
-    return MYDB_OK;
+    return sink_ok(ectx, "DROP TABLE", -1, "OK  Table '%s' dropped", s->table_name.c_str());
 }
 
 /* ======================================================================
@@ -528,7 +506,7 @@ int exec_drop_table(ExecContext *ectx, const DropTableStatement *s,
 
 int exec_show_tables(ExecContext *ectx,
                      const ShowTablesStatement * /*s*/,
-                     char *out, size_t cap)
+                     char *, size_t)
 {
     REQUIRE_LOGIN(ectx);
     REQUIRE_SCHEMA(ectx);
@@ -536,8 +514,7 @@ int exec_show_tables(ExecContext *ectx,
     char hdr[64];
     snprintf(hdr, sizeof(hdr), "Tables_in_%s", ectx->conn->current_schema_name);
 
-    ResultBuf    rb(out, cap);
-    TableBuilder tb;
+    SinkTable tb(ectx);
     tb.set_headers({hdr});
 
     for (int i = 0; i < MAX_RELATIONS_PER_SCHEMA; i++) {
@@ -545,8 +522,8 @@ int exec_show_tables(ExecContext *ectx,
         tb.add_row({pctx_active_schema(ectx->partition)->relations[i].relation_name});
     }
 
-    tb.render(rb);
-    return MYDB_OK;
+    tb.emit();
+    return sink_end_rows(ectx, "SHOW");
 }
 
 /* ======================================================================
@@ -555,13 +532,12 @@ int exec_show_tables(ExecContext *ectx,
 
 int exec_show_databases(ExecContext *ectx,
                         const ShowDatabasesStatement * /*s*/,
-                        char *out, size_t cap)
+                        char *, size_t)
 {
     REQUIRE_LOGIN(ectx);
     REQUIRE_PARTITION(ectx);
 
-    ResultBuf    rb(out, cap);
-    TableBuilder tb;
+    SinkTable tb(ectx);
     tb.set_headers({"Database"});
 
     const Catalog *cat = pctx_catalog(ectx->partition);
@@ -570,8 +546,8 @@ int exec_show_databases(ExecContext *ectx,
         tb.add_row({cat->schemas[i].schema_name});
     }
 
-    tb.render(rb);
-    return MYDB_OK;
+    tb.emit();
+    return sink_end_rows(ectx, "SHOW");
 }
 
 static void fmt_datetime_ts(uint64_t dt, char *buf, size_t cap);
@@ -582,16 +558,14 @@ static void fmt_datetime_ts(uint64_t dt, char *buf, size_t cap);
 
 int exec_database(ExecContext *ectx,
                   const DatabaseStatement * /*s*/,
-                  char *out, size_t cap)
+                  char *, size_t)
 {
     REQUIRE_LOGIN(ectx);
 
+    /* The MyDB client prints just the name (or the notice). */
     if (!ectx->conn->schema_active)
-        snprintf(out, cap, "No database selected");
-    else
-        snprintf(out, cap, "%s", ectx->conn->current_schema_name);
-
-    return MYDB_OK;
+        return sink_ok(ectx, "SHOW", -1, "No database selected");
+    return sink_ok(ectx, "SHOW", -1, "%s", ectx->conn->current_schema_name);
 }
 
 /* ======================================================================
@@ -600,17 +574,16 @@ int exec_database(ExecContext *ectx,
 
 int exec_show_users(ExecContext *ectx,
                     const ShowUsersStatement * /*s*/,
-                    char *out, size_t cap)
+                    char *, size_t)
 {
     REQUIRE_LOGIN(ectx);
 
     if (ectx->conn->user_id != 1) {
-        snprintf(out, cap, "  Error: SHOW USERS requires root privileges");
+        sink_errorf(ectx, MYDB_ERR_PERM, "SHOW USERS requires root privileges");
         return MYDB_ERR_PERM;
     }
 
-    ResultBuf    rb(out, cap);
-    TableBuilder tb;
+    SinkTable tb(ectx);
     tb.set_headers({"user_id", "username", "is_active", "created_at", "last_login"});
 
     const UsersFile *uf = &ectx->engine->system_schema.users;
@@ -631,8 +604,8 @@ int exec_show_users(ExecContext *ectx,
         });
     }
 
-    tb.render(rb);
-    return MYDB_OK;
+    tb.emit();
+    return sink_end_rows(ectx, "SHOW");
 }
 
 /* ======================================================================
@@ -641,15 +614,14 @@ int exec_show_users(ExecContext *ectx,
 
 int exec_show_grants(ExecContext *ectx,
                      const ShowGrantsStatement *s,
-                     char *out, size_t cap)
+                     char *, size_t)
 {
     REQUIRE_LOGIN(ectx);
 
     uint32_t target_id = (s->user_id == 0) ? ectx->conn->user_id : s->user_id;
 
     if (target_id != ectx->conn->user_id && ectx->conn->user_id != 1) {
-        snprintf(out, cap,
-                 "  Error: SHOW GRANTS for another user requires root privileges");
+        sink_errorf(ectx, MYDB_ERR_PERM, "SHOW GRANTS for another user requires root privileges");
         return MYDB_ERR_PERM;
     }
 
@@ -657,12 +629,11 @@ int exec_show_grants(ExecContext *ectx,
     UserSlot target_slot;
     if (users_find_by_id(&ectx->engine->system_schema.users, target_id, &target_slot)
             != MYDB_OK) {
-        snprintf(out, cap, "  Error: user_id %u does not exist", target_id);
+        sink_errorf(ectx, MYDB_ERR_NOT_FOUND, "user_id %u does not exist", target_id);
         return MYDB_ERR_NOT_FOUND;
     }
 
-    ResultBuf    rb(out, cap);
-    TableBuilder tb;
+    SinkTable tb(ectx);
     tb.set_headers({"privilege_id", "grantee", "schema_name",
                     "partition_id", "granted_by", "granted_at"});
 
@@ -694,8 +665,8 @@ int exec_show_grants(ExecContext *ectx,
         });
     }
 
-    tb.render(rb);
-    return MYDB_OK;
+    tb.emit();
+    return sink_end_rows(ectx, "SHOW");
 }
 
 /* ======================================================================
@@ -703,7 +674,7 @@ int exec_show_grants(ExecContext *ectx,
  * ====================================================================== */
 
 int exec_analyze_table(ExecContext *ectx, const AnalyzeTableStatement *s,
-                       char *out, size_t cap)
+                       char *, size_t)
 {
     REQUIRE_LOGIN(ectx);
     REQUIRE_SCHEMA(ectx);
@@ -712,7 +683,7 @@ int exec_analyze_table(ExecContext *ectx, const AnalyzeTableStatement *s,
                              pm_find_relation_const(ectx->partition, s->table_name.c_str()));
     const RelationDef *rel = rel_guard.get();
     if (!rel) {
-        snprintf(out, cap, "  Error: table '%s' does not exist",
+        sink_errorf(ectx, MYDB_ERR_NOT_FOUND, "table '%s' does not exist",
                  s->table_name.c_str());
         return MYDB_ERR_NOT_FOUND;
     }
@@ -728,7 +699,7 @@ int exec_analyze_table(ExecContext *ectx, const AnalyzeTableStatement *s,
      */
     int slot_idx = pm_relation_slot_index(ectx->partition, s->table_name.c_str());
     if (slot_idx < 0 || slot_idx >= MAX_RELATIONS_PER_SCHEMA) {
-        snprintf(out, cap, "  Error: cannot locate '%s' in schema",
+        sink_errorf(ectx, MYDB_ERR, "cannot locate '%s' in schema",
                  s->table_name.c_str());
         return MYDB_ERR;
     }
@@ -740,21 +711,19 @@ int exec_analyze_table(ExecContext *ectx, const AnalyzeTableStatement *s,
      * StatsBuffer owns the handle's lifecycle — we neither open nor close.
      */
     if (!ectx->stats) {
-        snprintf(out, cap,
-                 "  Error: statistics storage unavailable for this schema");
+        sink_errorf(ectx, MYDB_ERR, "statistics storage unavailable for this schema");
         return MYDB_ERR;
     }
 
     int rc = pm_analyze_table(ectx->partition, (RelationDef *)rel,
                               ectx->stats, slot_idx);
     if (rc != MYDB_OK) {
-        format_error(rc, out, cap, s->table_name.c_str());
+        sink_error_rc(ectx, rc, s->table_name.c_str());
         return rc;
     }
 
-    snprintf(out, cap, "OK  Statistics updated for '%s'",
+    return sink_ok(ectx, "ANALYZE", -1, "OK  Statistics updated for '%s'",
              s->table_name.c_str());
-    return MYDB_OK;
 }
 
 /* ======================================================================
@@ -927,7 +896,7 @@ static void fmt_stat_numeric(int64_t v, const ColumnDef *col, char *buf, size_t 
 
 int exec_describe_table(ExecContext *ectx,
                         const DescribeTableStatement *s,
-                        char *out, size_t cap)
+                        char *, size_t)
 {
     REQUIRE_LOGIN(ectx);
     REQUIRE_SCHEMA(ectx);
@@ -936,7 +905,7 @@ int exec_describe_table(ExecContext *ectx,
                              pm_find_relation_const(ectx->partition, s->table_name.c_str()));
     const RelationDef *rel = rel_guard.get();
     if (!rel) {
-        snprintf(out, cap, "  Error: Table '%s' not found in schema '%s'",
+        sink_errorf(ectx, MYDB_ERR, "Table '%s' not found in schema '%s'",
                  s->table_name.c_str(), ectx->conn->current_schema_name);
         return MYDB_ERR;
     }
@@ -965,8 +934,7 @@ int exec_describe_table(ExecContext *ectx,
         }
     }
 
-    ResultBuf    rb(out, cap);
-    TableBuilder tb;
+    SinkTable tb(ectx);
 
     /* Set column headers — 8 base columns. */
     tb.set_headers({"Field", "Type", "Null", "Key",
@@ -1018,7 +986,7 @@ int exec_describe_table(ExecContext *ectx,
                     def_buf, indexed, ref_buf, extra});
     }
 
-    tb.render(rb);
+    tb.emit();
 
     /* FULL mode — second section: stats table. */
     if (s->full) {
@@ -1034,9 +1002,9 @@ int exec_describe_table(ExecContext *ectx,
         /* Emit blank line + stats section header. */
         char sec_line[128];
         snprintf(sec_line, sizeof(sec_line), "\n-- %s --\n", stats_hdr);
-        rb.append(sec_line);
+        sink_text(ectx, sec_line);
 
-        TableBuilder stb;
+        SinkTable stb(ectx);
         stb.set_headers({"Field", "Stats", "Distinct", "Nulls", "Rows", "Min", "Max"});
 
         for (int i = 0; i < (int)rel->num_columns; i++) {
@@ -1070,11 +1038,11 @@ int exec_describe_table(ExecContext *ectx,
                          rows_buf, min_buf, max_buf});
         }
 
-        stb.render(rb);
+        stb.emit();
         /* sf is the engine-pooled handle — do not close it here. */
     }
 
-    return MYDB_OK;
+    return sink_end_rows(ectx, "SELECT");
 }
 
 /* ======================================================================
@@ -1101,7 +1069,7 @@ int exec_describe_table(ExecContext *ectx,
 
 int exec_describe_schema(ExecContext *ectx,
                          const DescribeSchemaStatement * /*s*/,
-                         char *out, size_t cap)
+                         char *, size_t)
 {
     REQUIRE_LOGIN(ectx);
     REQUIRE_PARTITION(ectx);   /* analysts may not inspect schema metadata */
@@ -1110,7 +1078,6 @@ int exec_describe_schema(ExecContext *ectx,
     const SchemaFile   *sf  = pctx_active_schema(ectx->partition);
     const SchemaHeader *hdr = &sf->header;
 
-    ResultBuf rb(out, cap);
 
     /* ---- Section 1: header properties ---- */
     char ts1[32], ts2[32];
@@ -1118,7 +1085,7 @@ int exec_describe_schema(ExecContext *ectx,
     fmt_datetime_ts(hdr->last_modified, ts2, sizeof(ts2));
 
     {
-        TableBuilder tb;
+        SinkTable tb(ectx);
         tb.set_headers({"Property", "Value"});
 
         char pid[16], nrel[16];
@@ -1130,14 +1097,14 @@ int exec_describe_schema(ExecContext *ectx,
         tb.add_row({"Created",       ts1});
         tb.add_row({"Last Modified", ts2});
         tb.add_row({"Tables",        nrel});
-        tb.render(rb);
+        tb.emit();
     }
 
-    rb.append("\n");
+    sink_text(ectx, "\n");
 
     /* ---- Section 2: per-table summary ---- */
     {
-        TableBuilder tb;
+        SinkTable tb(ectx);
         tb.set_headers({"Table", "Columns", "Rows", "Pages", "Height", "Size"});
 
         for (int i = 0; i < MAX_RELATIONS_PER_SCHEMA; i++) {
@@ -1156,10 +1123,10 @@ int exec_describe_schema(ExecContext *ectx,
 
             tb.add_row({re->relation_name, ncols, nrows, npages, height, size_buf});
         }
-        tb.render(rb);
+        tb.emit();
     }
 
-    return MYDB_OK;
+    return sink_end_rows(ectx, "SELECT");
 }
 
 /* ======================================================================
@@ -1193,7 +1160,7 @@ int exec_describe_schema(ExecContext *ectx,
 
 int exec_describe_partition(ExecContext *ectx,
                             const DescribePartitionStatement * /*s*/,
-                            char *out, size_t cap)
+                            char *, size_t)
 {
     REQUIRE_LOGIN(ectx);
     REQUIRE_PARTITION(ectx);   /* analysts may not inspect partition metadata */
@@ -1202,7 +1169,6 @@ int exec_describe_partition(ExecContext *ectx,
     if (!cat) return MYDB_ERR_PERM;
     const CatalogHeader *hdr = &cat->header;
 
-    ResultBuf rb(out, cap);
 
     /* ---- Section 1: partition properties ---- */
     char ts1[32], ts2[32];
@@ -1217,7 +1183,7 @@ int exec_describe_partition(ExecContext *ectx,
     fmt_bytes(free_bytes,       free_buf,  sizeof(free_buf));
 
     {
-        TableBuilder tb;
+        SinkTable tb(ectx);
         tb.set_headers({"Property", "Value"});
 
         char pid[16], ndb[16];
@@ -1233,14 +1199,14 @@ int exec_describe_partition(ExecContext *ectx,
         tb.add_row({"Created",       ts1});
         tb.add_row({"Last Modified", ts2});
         tb.add_row({"Databases",     ndb});
-        tb.render(rb);
+        tb.emit();
     }
 
-    rb.append("\n");
+    sink_text(ectx, "\n");
 
     /* ---- Section 2: schema list ---- */
     {
-        TableBuilder tb;
+        SinkTable tb(ectx);
         tb.set_headers({"Database", "Tables"});
 
         for (int i = 0; i < MAX_SCHEMAS_PER_PARTITION; i++) {
@@ -1250,10 +1216,10 @@ int exec_describe_partition(ExecContext *ectx,
             snprintf(nrel, sizeof(nrel), "%u", (unsigned)se->num_relations);
             tb.add_row({se->schema_name, nrel});
         }
-        tb.render(rb);
+        tb.emit();
     }
 
-    return MYDB_OK;
+    return sink_end_rows(ectx, "SELECT");
 }
 
 /* ======================================================================
@@ -1301,7 +1267,7 @@ static int parse_quota_str(const std::string &s, uint64_t *out_bytes)
 
 int exec_create_user(ExecContext *ectx,
                      const CreateUserStatement *s,
-                     char *out, size_t cap)
+                     char *, size_t)
 {
     REQUIRE_LOGIN(ectx);
 
@@ -1309,8 +1275,7 @@ int exec_create_user(ExecContext *ectx,
     uint64_t quota = 0;
     if (!s->quota_str.empty()) {
         if (parse_quota_str(s->quota_str, &quota) != MYDB_OK) {
-            snprintf(out, cap,
-                     "  Error: invalid quota '%s' — use format nM or nG "
+            sink_errorf(ectx, MYDB_ERR, "invalid quota '%s' — use format nM or nG "
                      "(e.g. 500M, 2G), range 100M–5G",
                      s->quota_str.c_str());
             return MYDB_ERR;
@@ -1327,26 +1292,24 @@ int exec_create_user(ExecContext *ectx,
                                 part_name,
                                 quota);
     if (rc == MYDB_ERR_PERM) {
-        snprintf(out, cap, "  Error: only root may create users");
+        sink_errorf(ectx, rc, "only root may create users");
         return rc;
     }
     if (rc == MYDB_ERR_DUPLICATE) {
-        snprintf(out, cap,
-                 "  Error: user or partition name '%s' already exists",
+        sink_errorf(ectx, rc, "user or partition name '%s' already exists",
                  s->username.c_str());
         return rc;
     }
     if (rc == MYDB_ERR_FULL) {
-        snprintf(out, cap, "  Error: partition limit reached");
+        sink_errorf(ectx, rc, "partition limit reached");
         return rc;
     }
     if (rc != MYDB_OK) {
-        format_error(rc, out, cap, s->username.c_str());
+        sink_error_rc(ectx, rc, s->username.c_str());
         return rc;
     }
 
-    snprintf(out, cap, "OK  User '%s' created", s->username.c_str());
-    return MYDB_OK;
+    return sink_ok(ectx, "CREATE ROLE", -1, "OK  User '%s' created", s->username.c_str());
 }
 
 /* ======================================================================
@@ -1355,29 +1318,27 @@ int exec_create_user(ExecContext *ectx,
 
 int exec_drop_user(ExecContext *ectx,
                    const DropUserStatement *s,
-                   char *out, size_t cap)
+                   char *, size_t)
 {
     REQUIRE_LOGIN(ectx);
 
     int rc = engine_drop_user(ectx->engine, ectx->conn_id,
                               s->username.c_str());
     if (rc == MYDB_ERR_PERM) {
-        snprintf(out, cap,
-                 "  Error: only root may drop users, and root cannot be dropped");
+        sink_errorf(ectx, rc, "only root may drop users, and root cannot be dropped");
         return rc;
     }
     if (rc == MYDB_ERR_NOT_FOUND) {
-        snprintf(out, cap, "  Error: user '%s' does not exist",
+        sink_errorf(ectx, rc, "user '%s' does not exist",
                  s->username.c_str());
         return rc;
     }
     if (rc != MYDB_OK) {
-        format_error(rc, out, cap, s->username.c_str());
+        sink_error_rc(ectx, rc, s->username.c_str());
         return rc;
     }
 
-    snprintf(out, cap, "OK  User '%s' dropped", s->username.c_str());
-    return MYDB_OK;
+    return sink_ok(ectx, "DROP ROLE", -1, "OK  User '%s' dropped", s->username.c_str());
 }
 
 /* ======================================================================
@@ -1386,7 +1347,7 @@ int exec_drop_user(ExecContext *ectx,
 
 int exec_alter_user(ExecContext *ectx,
                     const AlterUserStatement *s,
-                    char *out, size_t cap)
+                    char *, size_t)
 {
     REQUIRE_LOGIN(ectx);
 
@@ -1396,25 +1357,23 @@ int exec_alter_user(ExecContext *ectx,
                                             s->username.c_str(),
                                             s->new_password.c_str());
         if (rc == MYDB_ERR_PERM) {
-            snprintf(out, cap, "  Error: only root may change passwords");
+            sink_errorf(ectx, rc, "only root may change passwords");
             return rc;
         }
         if (rc == MYDB_ERR_NOT_FOUND) {
-            snprintf(out, cap, "  Error: user '%s' does not exist",
+            sink_errorf(ectx, rc, "user '%s' does not exist",
                      s->username.c_str());
             return rc;
         }
-        if (rc != MYDB_OK) { format_error(rc, out, cap, s->username.c_str()); return rc; }
+        if (rc != MYDB_OK) { sink_error_rc(ectx, rc, s->username.c_str()); return rc; }
 
-        snprintf(out, cap, "OK  Password updated for '%s'", s->username.c_str());
-        return MYDB_OK;
+        return sink_ok(ectx, "ALTER ROLE", -1, "OK  Password updated for '%s'", s->username.c_str());
 
     } else {  /* SET_QUOTA */
 
         uint64_t quota = 0;
         if (parse_quota_str(s->quota_str, &quota) != MYDB_OK) {
-            snprintf(out, cap,
-                     "  Error: invalid quota '%s' — use nM or nG, range 100M–5G",
+            sink_errorf(ectx, MYDB_ERR, "invalid quota '%s' — use nM or nG, range 100M–5G",
                      s->quota_str.c_str());
             return MYDB_ERR;
         }
@@ -1422,24 +1381,22 @@ int exec_alter_user(ExecContext *ectx,
         int rc = engine_alter_user_quota(ectx->engine, ectx->conn_id,
                                          s->username.c_str(), quota);
         if (rc == MYDB_ERR_PERM) {
-            snprintf(out, cap, "  Error: only root may alter quotas");
+            sink_errorf(ectx, rc, "only root may alter quotas");
             return rc;
         }
         if (rc == MYDB_ERR_NOT_FOUND) {
-            snprintf(out, cap, "  Error: user '%s' does not exist",
+            sink_errorf(ectx, rc, "user '%s' does not exist",
                      s->username.c_str());
             return rc;
         }
         if (rc == MYDB_ERR_FULL) {
-            snprintf(out, cap,
-                     "  Error: new quota is below current usage for user '%s'",
+            sink_errorf(ectx, rc, "new quota is below current usage for user '%s'",
                      s->username.c_str());
             return rc;
         }
-        if (rc != MYDB_OK) { format_error(rc, out, cap, s->username.c_str()); return rc; }
+        if (rc != MYDB_OK) { sink_error_rc(ectx, rc, s->username.c_str()); return rc; }
 
-        snprintf(out, cap, "OK  Quota updated for user '%s' to %s",
+        return sink_ok(ectx, "ALTER ROLE", -1, "OK  Quota updated for user '%s' to %s",
                  s->username.c_str(), s->quota_str.c_str());
-        return MYDB_OK;
     }
 }

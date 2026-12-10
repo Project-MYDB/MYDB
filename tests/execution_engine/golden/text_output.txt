@@ -1,0 +1,341 @@
+### CREATE DATABASE shop;
+rc=0
+OK  Database 'shop' created
+### CREATE DATABASE shop;
+rc=-3
+  Error: database 'shop' already exists
+### SHOW DATABASES;
+rc=0
+Database
+--------
+shop
+
+(1 row)
+### USE shop;
+rc=0
+OK  Database changed to 'shop'
+### DATABASE;
+rc=0
+shop
+### CREATE TABLE customers (id INT PRIMARY KEY, name VARCHAR(30) NOT NULL, balance DECIMAL(10,2), vip BOOL, joined DATE, last_seen DATETIME, tier ENUM('basic','gold','vip'));
+rc=0
+OK  Table 'customers' created
+### CREATE TABLE orders (id INT PRIMARY KEY, customer_id INT, amount INT, FOREIGN KEY (customer_id) REFERENCES customers(id));
+rc=0
+OK  Table 'orders' created
+### CREATE TABLE orders (id INT PRIMARY KEY);
+rc=-3
+  Error: table 'orders' already exists
+### CREATE INDEX ON orders(customer_id);
+rc=0
+OK  Index created on 'orders'('customer_id')
+### SHOW TABLES;
+rc=0
+Tables_in_shop
+--------------
+customers
+orders
+
+(2 rows)
+### DESCRIBE customers;
+rc=0
+Field      Type                  Null  Key  Default  Indexed  References  Extra
+---------  --------------------  ----  ---  -------  -------  ----------  -----
+id         INT                   NO    PRI  NULL     B-Tree               
+name       VARCHAR(30)           NO         NULL                          
+balance    DECIMAL(10,2)         YES        NULL                          
+vip        BOOL                  YES        NULL                          
+joined     DATE                  YES        NULL                          
+last_seen  DATETIME              YES        NULL                          
+tier       ENUM(basic,gold,vip)  YES        NULL                          
+
+(7 rows)
+### DESCRIBE TABLE orders;
+rc=0
+Field        Type  Null  Key  Default  Indexed  References     Extra
+-----------  ----  ----  ---  -------  -------  -------------  -----
+id           INT   NO    PRI  NULL     B-Tree                  
+customer_id  INT   YES   MUL  NULL     B-Tree   customers(id)  
+amount       INT   YES        NULL                             
+
+(3 rows)
+### INSERT INTO customers VALUES (1, 'Ann', 10.50, true, '2026-12-07', '2026-12-07 14:05:09', 'gold');
+rc=0
+OK  1 row affected
+### INSERT INTO customers VALUES (2, 'Bob', -0.50, false, '2025-01-31', '2025-01-31 00:00:01', 'basic');
+rc=0
+OK  1 row affected
+### INSERT INTO customers VALUES (3, 'Cy', -12.75, NULL, NULL, NULL, NULL);
+rc=0
+OK  1 row affected
+### INSERT INTO customers VALUES (4, 'Di', 0.05, true, '2024-02-29', '2024-02-29 23:59:59', 'vip');
+rc=0
+OK  1 row affected
+### INSERT INTO customers VALUES (1, 'Dup', 1.00, true, NULL, NULL, NULL);
+rc=-3
+  Error: duplicate key value: customers
+### INSERT INTO orders VALUES (10, 1, 100);
+rc=0
+OK  1 row affected
+### INSERT INTO orders VALUES (11, 1, 250);
+rc=0
+OK  1 row affected
+### INSERT INTO orders VALUES (12, 2, 75);
+rc=0
+OK  1 row affected
+### INSERT INTO orders VALUES (13, 99, 5);
+rc=-5
+  Error: foreign key violation: orders
+### SELECT * FROM customers;
+rc=0
+id  name  balance  vip    joined      last_seen            tier
+--  ----  -------  -----  ----------  -------------------  -----
+1   Ann   10.50    true   07-12-2026  2026-12-07 14:05:09  gold
+2   Bob   0.50     false  31-01-2025  2025-01-31 00:00:01  basic
+3   Cy    12.75    NULL   NULL        NULL                 NULL
+4   Di    0.05     true   29-02-2024  2024-02-29 23:59:59  vip
+
+(4 rows)
+### SELECT name, balance FROM customers;
+rc=0
+name  balance
+----  -------
+Ann   10.50
+Bob   0.50
+Cy    12.75
+Di    0.05
+
+(4 rows)
+### SELECT name AS who, vip FROM customers WHERE id > 1;
+rc=0
+who  vip
+---  -----
+Bob  false
+Cy   NULL
+Di   true
+
+(3 rows)
+### SELECT * FROM customers WHERE name = 'nobody';
+rc=0
+id  name  balance  vip  joined  last_seen  tier
+--  ----  -------  ---  ------  ---------  ----
+
+(0 rows)
+### SELECT * FROM customers WHERE balance < 0 ORDER BY balance;
+rc=0
+id  name  balance  vip  joined  last_seen  tier
+--  ----  -------  ---  ------  ---------  ----
+
+(0 rows)
+### SELECT id, name FROM customers ORDER BY id DESC LIMIT 2;
+rc=0
+id  name
+--  ----
+4   Di
+3   Cy
+
+(2 rows)
+### SELECT COUNT(DISTINCT customer_id) FROM orders;
+rc=0
+COUNT(DISTINCT customer_id)
+---------------------------
+3
+
+(1 row)
+### SELECT COUNT(*) FROM orders;
+rc=0
+COUNT(*)
+--------
+3
+
+(1 row)
+### SELECT COUNT(*), SUM(amount), MIN(amount), MAX(amount), AVG(amount) FROM orders;
+rc=0
+COUNT(*)  SUM(amount)  MIN(amount)  MAX(amount)  AVG(amount)
+--------  -----------  -----------  -----------  -----------
+3         425          75           250          141.67
+
+(1 row)
+### SELECT COUNT(vip) AS n FROM customers;
+rc=0
+n
+-
+3
+
+(1 row)
+### SELECT MIN(balance), MAX(balance), SUM(balance) FROM customers;
+rc=0
+MIN(balance)  MAX(balance)  SUM(balance)
+------------  ------------  ------------
+0.05          12.75         23.80
+
+(1 row)
+### SELECT customer_id, COUNT(*), SUM(amount) FROM orders GROUP BY customer_id;
+rc=0
+customer_id  COUNT(*)  SUM(amount)
+-----------  --------  -----------
+1            2         350
+2            1         75
+
+(2 rows)
+### SELECT customer_id, SUM(amount) AS total FROM orders GROUP BY customer_id HAVING total > 100;
+rc=-1
+  Error: column 'total' does not exist in table 'orders'
+### SELECT customers.name, orders.amount FROM customers JOIN orders ON customers.id = orders.customer_id;
+rc=0
+customers.name  orders.amount
+--------------  -------------
+Ann             100
+Ann             250
+Bob             75
+
+(3 rows)
+### SELECT c.name, o.amount FROM customers c JOIN orders o ON c.id = o.customer_id WHERE o.amount > 80 ORDER BY o.amount;
+rc=0
+c.name  o.amount
+------  --------
+Ann     100
+Ann     250
+
+(2 rows)
+### SELECT * FROM customers WHERE name LIKE 'A%';
+rc=0
+id  name  balance  vip   joined      last_seen            tier
+--  ----  -------  ----  ----------  -------------------  ----
+1   Ann   10.50    true  07-12-2026  2026-12-07 14:05:09  gold
+
+(1 row)
+### SELECT * FROM customers WHERE vip IS NULL;
+rc=0
+id  name  balance  vip   joined  last_seen  tier
+--  ----  -------  ----  ------  ---------  ----
+3   Cy    12.75    NULL  NULL    NULL       NULL
+
+(1 row)
+### SELECT * FROM missing;
+rc=-2
+  Error: table 'missing' does not exist
+### SELECT nope FROM customers;
+rc=-1
+  Error: column 'nope' does not exist in table 'customers'
+### SELEC 1;
+rc=-1
+  Error: parse error at 1:1: Unsupported or unrecognized statement., got SELEC
+### UPDATE customers SET balance = 99.99 WHERE id = 3;
+rc=0
+OK  1 row affected
+### UPDATE customers SET balance = 1.00 WHERE id = 1000;
+rc=0
+OK  0 rows affected
+### SELECT id, balance FROM customers WHERE id = 3;
+rc=0
+id  balance
+--  -------
+3   99.99
+
+(1 row)
+### DELETE FROM orders WHERE id = 12;
+rc=0
+OK  1 row affected
+### DELETE FROM orders WHERE id = 1234;
+rc=0
+OK  0 rows affected
+### DELETE FROM customers WHERE id = 1;
+rc=-5
+  Error: foreign key violation: customers
+### COMMIT;
+rc=-7
+  Error: no active transaction
+### ROLLBACK;
+rc=-7
+  Error: no active transaction
+### BEGIN;
+rc=0
+OK  BEGIN
+### BEGIN;
+rc=-1
+  Error: there is already an open transaction
+### INSERT INTO orders VALUES (20, 4, 1);
+rc=0
+OK  1 row affected
+### ROLLBACK;
+rc=0
+OK  ROLLBACK
+### SELECT COUNT(*) FROM orders;
+rc=0
+COUNT(*)
+--------
+2
+
+(1 row)
+### BEGIN;
+rc=0
+OK  BEGIN
+### INSERT INTO orders VALUES (21, 4, 2);
+rc=0
+OK  1 row affected
+### COMMIT;
+rc=0
+OK  COMMIT
+### SELECT COUNT(*) FROM orders;
+rc=0
+COUNT(*)
+--------
+3
+
+(1 row)
+### ANALYZE TABLE orders;
+rc=0
+OK  Statistics updated for 'orders'
+### SHOW GRANTS;
+rc=0
+privilege_id  grantee  schema_name  partition_id  granted_by  granted_at
+------------  -------  -----------  ------------  ----------  ----------
+
+(0 rows)
+### CREATE USER alice IDENTIFIED BY 'pw12345678';
+rc=0
+OK  User 'alice' created
+### CREATE USER alice IDENTIFIED BY 'pw12345678';
+rc=-3
+  Error: user or partition name 'alice' already exists
+### ALTER USER alice IDENTIFIED BY 'newpw1234567';
+rc=0
+OK  Password updated for 'alice'
+### ALTER USER alice SET QUOTA 200M;
+rc=0
+OK  Quota updated for user 'alice' to 200M
+### DROP USER alice;
+rc=0
+OK  User 'alice' dropped
+### DROP USER alice;
+rc=-2
+  Error: user 'alice' does not exist
+### DROP TABLE orders;
+rc=0
+OK  Table 'orders' dropped
+### DROP TABLE orders;
+rc=-2
+  Error: table 'orders' does not exist
+### SHOW TABLES;
+rc=0
+Tables_in_shop
+--------------
+customers
+
+(1 row)
+### DISCONNECT;
+rc=0
+OK  Disconnected from 'shop'  (no active database)
+### SHOW TABLES;
+rc=-1
+  Error: no schema selected — run USE <schema> first
+### DROP DATABASE shop;
+rc=0
+OK  Database 'shop' dropped
+### SHOW DATABASES;
+rc=0
+Database
+--------
+
+(0 rows)

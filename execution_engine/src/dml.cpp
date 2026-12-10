@@ -7,6 +7,7 @@
 
 #include "ast_executor.hpp"
 #include "exec_internal.h"
+#include "exec_sink.hpp"
 #include "result_fmt.hpp"
 #include "value_cast.hpp"
 #include "expr_eval.hpp"
@@ -68,7 +69,7 @@ static int is_now_sentinel(const ColumnDef *col)
 }
 
 int exec_insert(ExecContext *ectx, const InsertStatement *s,
-                char *out, size_t cap)
+                char *, size_t)
 {
     REQUIRE_LOGIN(ectx);
     REQUIRE_SCHEMA(ectx);
@@ -76,7 +77,7 @@ int exec_insert(ExecContext *ectx, const InsertStatement *s,
     /* write access check */
     int rc = engine_check_access(ectx->engine, ectx->conn_id, 1);
     if (rc != MYDB_OK) {
-        format_error(rc, out, cap, s->table_name.c_str());
+        sink_error_rc(ectx, rc, s->table_name.c_str());
         return rc;
     }
 
@@ -85,7 +86,7 @@ int exec_insert(ExecContext *ectx, const InsertStatement *s,
                              pm_find_relation_const(ectx->partition, s->table_name.c_str()));
     const RelationDef *rel_c = rel_guard.get();
     if (!rel_c) {
-        snprintf(out, cap, "  Error: table '%s' does not exist",
+        sink_errorf(ectx, MYDB_ERR_NOT_FOUND, "table '%s' does not exist",
                  s->table_name.c_str());
         return MYDB_ERR_NOT_FOUND;
     }
@@ -93,7 +94,7 @@ int exec_insert(ExecContext *ectx, const InsertStatement *s,
     RelationDef *rel = (RelationDef *)rel_c;
 
     if (s->rows.empty()) {
-        snprintf(out, cap, "  Error: INSERT has no values");
+        sink_errorf(ectx, MYDB_ERR, "INSERT has no values");
         return MYDB_ERR;
     }
 
@@ -123,8 +124,7 @@ int exec_insert(ExecContext *ectx, const InsertStatement *s,
         size_t want = named ? s->target_columns.size()
                             : (size_t)non_ai_cols;
         if (have != want) {
-            snprintf(out, cap,
-                     "  Error: row %zu has %zu value%s but %zu %s expected",
+            sink_errorf(ectx, MYDB_ERR, "row %zu has %zu value%s but %zu %s expected",
                      ri + 1, have, have == 1 ? "" : "s", want,
                      named ? "columns listed"
                            : "non-AUTO_INCREMENT columns in table");
@@ -148,13 +148,12 @@ int exec_insert(ExecContext *ectx, const InsertStatement *s,
         for (int ci = 0; ci < (int)s->target_columns.size(); ci++) {
             int idx = resolve_col(rel, s->target_columns[(size_t)ci]);
             if (idx < 0) {
-                snprintf(out, cap, "  Error: unknown column '%s'",
+                sink_errorf(ectx, MYDB_ERR, "unknown column '%s'",
                          s->target_columns[(size_t)ci].c_str());
                 return MYDB_ERR;
             }
             if (rel->columns[idx].is_auto_increment) {
-                snprintf(out, cap,
-                         "  Error: column '%s' is AUTO_INCREMENT — "
+                sink_errorf(ectx, MYDB_ERR, "column '%s' is AUTO_INCREMENT — "
                          "value must not be provided",
                          rel->columns[idx].name);
                 return MYDB_ERR;
@@ -200,13 +199,11 @@ int exec_insert(ExecContext *ectx, const InsertStatement *s,
                     rc = MYDB_ERR;
                     AUTOCOMMIT_END(ectx, rc);
                     if (col->type == TYPE_INT)
-                        snprintf(out, cap,
-                                 "  Error: value '%s' is out of range for column '%s'"
+                        sink_errorf(ectx, rc, "value '%s' is out of range for column '%s'"
                                  " (INT is 32-bit signed: -2147483648 to 2147483647)",
                                  raw.c_str(), col->name);
                     else
-                        snprintf(out, cap,
-                                 "  Error: value '%s' is not valid for column '%s' (%s)",
+                        sink_errorf(ectx, rc, "value '%s' is not valid for column '%s' (%s)",
                                  raw.c_str(), col->name,
                                  vals[(size_t)col_src[ci]].c_str());
                     return rc;
@@ -238,8 +235,7 @@ int exec_insert(ExecContext *ectx, const InsertStatement *s,
             if (col->is_not_null && !col->is_auto_increment && v->is_null) {
                 rc = MYDB_ERR_NULL_VIOLATION;
                 AUTOCOMMIT_END(ectx, rc);
-                snprintf(out, cap,
-                         "  Error: column '%s' cannot be NULL", col->name);
+                sink_errorf(ectx, rc, "column '%s' cannot be NULL", col->name);
                 return rc;
             }
         }
@@ -247,7 +243,7 @@ int exec_insert(ExecContext *ectx, const InsertStatement *s,
         rc = pm_insert(ectx->partition, rel, &row);
         if (rc != MYDB_OK) {
             AUTOCOMMIT_END(ectx, rc);
-            format_error(rc, out, cap, s->table_name.c_str());
+            sink_error_rc(ectx, rc, s->table_name.c_str());
             return rc;
         }
         ninserted++;
@@ -270,9 +266,8 @@ int exec_insert(ExecContext *ectx, const InsertStatement *s,
                 _total, _commit, ninserted ? _total / (double)ninserted : 0.0);
     }
 
-    snprintf(out, cap, "OK  %zu row%s affected",
-             ninserted, ninserted == 1 ? "" : "s");
-    return MYDB_OK;
+    return sink_ok(ectx, "INSERT", (int64_t)ninserted, "OK  %zu row%s affected",
+                   ninserted, ninserted == 1 ? "" : "s");
 }
 
 /* ======================================================================
@@ -281,7 +276,7 @@ int exec_insert(ExecContext *ectx, const InsertStatement *s,
 
 int exec_update(ExecContext *ectx,
                 const UpdateStatement *s,
-                char *out, size_t cap)
+                char *, size_t)
 {
     REQUIRE_LOGIN(ectx);
     REQUIRE_SCHEMA(ectx);
@@ -289,7 +284,7 @@ int exec_update(ExecContext *ectx,
     /* write access check */
     int rc = engine_check_access(ectx->engine, ectx->conn_id, 1);
     if (rc != MYDB_OK) {
-        format_error(rc, out, cap, s->table_name.c_str());
+        sink_error_rc(ectx, rc, s->table_name.c_str());
         return rc;
     }
 
@@ -298,7 +293,7 @@ int exec_update(ExecContext *ectx,
                              pm_find_relation_const(ectx->partition, s->table_name.c_str()));
     const RelationDef *rel_c = rel_guard.get();
     if (!rel_c) {
-        snprintf(out, cap, "  Error: table '%s' does not exist",
+        sink_errorf(ectx, MYDB_ERR_NOT_FOUND, "table '%s' does not exist",
                  s->table_name.c_str());
         return MYDB_ERR_NOT_FOUND;
     }
@@ -308,19 +303,17 @@ int exec_update(ExecContext *ectx,
     for (const auto &assign : s->assignments) {
         int ci = resolve_col(rel, assign.first);
         if (ci < 0) {
-            snprintf(out, cap, "  Error: unknown column '%s'",
+            sink_errorf(ectx, MYDB_ERR, "unknown column '%s'",
                      assign.first.c_str());
             return MYDB_ERR;
         }
         if (rel->columns[ci].is_auto_increment) {
-            snprintf(out, cap,
-                     "  Error: column '%s' is AUTO_INCREMENT and cannot be updated",
+            sink_errorf(ectx, MYDB_ERR, "column '%s' is AUTO_INCREMENT and cannot be updated",
                      rel->columns[ci].name);
             return MYDB_ERR;
         }
         if (!validate_literal(assign.second, rel->columns[ci])) {
-            snprintf(out, cap,
-                     "  Error: value '%s' is not valid for column '%s'",
+            sink_errorf(ectx, MYDB_ERR, "value '%s' is not valid for column '%s'",
                      assign.second.c_str(), rel->columns[ci].name);
             return MYDB_ERR;
         }
@@ -330,8 +323,7 @@ int exec_update(ExecContext *ectx,
     if (s->where_clause) {
         const char *bad = validate_expr_cols(s->where_clause->root.get(), rel);
         if (bad) {
-            snprintf(out, cap,
-                     "  Error: column '%s' does not exist in table '%s'",
+            sink_errorf(ectx, MYDB_ERR, "column '%s' does not exist in table '%s'",
                      bad, s->table_name.c_str());
             return MYDB_ERR;
         }
@@ -365,7 +357,7 @@ int exec_update(ExecContext *ectx,
         /* NOT NULL check on the new values */
         for (int i = 0; i < rel->num_columns; i++) {
             if (rel->columns[i].is_not_null && new_row.cols[i].is_null) {
-                snprintf(out, cap, "  Error: column '%s' cannot be NULL",
+                sink_errorf(ectx, MYDB_ERR_NULL_VIOLATION, "column '%s' cannot be NULL",
                          rel->columns[i].name);
                 rc = MYDB_ERR_NULL_VIOLATION;
                 return false;   /* stop the scan */
@@ -374,7 +366,7 @@ int exec_update(ExecContext *ectx,
 
         rc = pm_update(ectx->partition, rel, rid, &new_row);
         if (rc != MYDB_OK) {
-            format_error(rc, out, cap, s->table_name.c_str());
+            sink_error_rc(ectx, rc, s->table_name.c_str());
             return false;   /* stop the scan */
         }
 
@@ -431,9 +423,8 @@ int exec_update(ExecContext *ectx,
 
     if (rc != MYDB_OK) return rc;
 
-    snprintf(out, cap, "OK  %zu row%s affected",
-             naffected, naffected == 1 ? "" : "s");
-    return MYDB_OK;
+    return sink_ok(ectx, "UPDATE", (int64_t)naffected, "OK  %zu row%s affected",
+                   naffected, naffected == 1 ? "" : "s");
 }
 
 /* ======================================================================
@@ -450,11 +441,11 @@ int exec_update(ExecContext *ectx,
  * rid is only a hint for pm_delete: after earlier deletes it can be
  * stale, and the row is then found by its PK.
  *
- * Closes cur. Returns MYDB_OK, or the first error with its message in out.
+ * Closes cur. Returns MYDB_OK, or the first error (its message goes to the sink).
  */
 static int delete_collected(ExecContext *ectx, const DeleteStatement *s,
                             RelationDef *rel, Cursor *cur,
-                            size_t *naffected, char *out, size_t cap)
+                            size_t *naffected)
 {
     struct Match { Value pk; RID rid; };
     std::vector<Match> matches;
@@ -478,7 +469,7 @@ static int delete_collected(ExecContext *ectx, const DeleteStatement *s,
         /* already removed by a cascade on a table that references itself */
         if (rc == MYDB_ERR_NOT_FOUND) continue;
         if (rc != MYDB_OK) {
-            format_error(rc, out, cap, s->table_name.c_str());
+            sink_error_rc(ectx, rc, s->table_name.c_str());
             return rc;
         }
         (*naffected)++;
@@ -488,7 +479,7 @@ static int delete_collected(ExecContext *ectx, const DeleteStatement *s,
 
 int exec_delete(ExecContext *ectx,
                 const DeleteStatement *s,
-                char *out, size_t cap)
+                char *, size_t)
 {
     REQUIRE_LOGIN(ectx);
     REQUIRE_SCHEMA(ectx);
@@ -496,7 +487,7 @@ int exec_delete(ExecContext *ectx,
     /* write access check */
     int rc = engine_check_access(ectx->engine, ectx->conn_id, 1);
     if (rc != MYDB_OK) {
-        format_error(rc, out, cap, s->table_name.c_str());
+        sink_error_rc(ectx, rc, s->table_name.c_str());
         return rc;
     }
 
@@ -505,7 +496,7 @@ int exec_delete(ExecContext *ectx,
                              pm_find_relation_const(ectx->partition, s->table_name.c_str()));
     const RelationDef *rel_c = rel_guard.get();
     if (!rel_c) {
-        snprintf(out, cap, "  Error: table '%s' does not exist",
+        sink_errorf(ectx, MYDB_ERR_NOT_FOUND, "table '%s' does not exist",
                  s->table_name.c_str());
         return MYDB_ERR_NOT_FOUND;
     }
@@ -515,8 +506,7 @@ int exec_delete(ExecContext *ectx,
     if (s->where_clause) {
         const char *bad = validate_expr_cols(s->where_clause->root.get(), rel);
         if (bad) {
-            snprintf(out, cap,
-                     "  Error: column '%s' does not exist in table '%s'",
+            sink_errorf(ectx, MYDB_ERR, "column '%s' does not exist in table '%s'",
                      bad, s->table_name.c_str());
             return MYDB_ERR;
         }
@@ -541,7 +531,7 @@ int exec_delete(ExecContext *ectx,
             rc = pm_delete(ectx->partition, rel,
                            &row->cols[rel->pk_col_idx], row->rid);
             if (rc == MYDB_OK) naffected++;
-            else format_error(rc, out, cap, s->table_name.c_str());
+            else sink_error_rc(ectx, rc, s->table_name.c_str());
         }
         break;
     }
@@ -552,26 +542,26 @@ int exec_delete(ExecContext *ectx,
             rc = pm_delete(ectx->partition, rel,
                            &row->cols[rel->pk_col_idx], row->rid);
             if (rc == MYDB_OK) naffected++;
-            else format_error(rc, out, cap, s->table_name.c_str());
+            else sink_error_rc(ectx, rc, s->table_name.c_str());
         }
         break;
     }
 
     case AP_SCAN_FROM: {
         Cursor *cur = pm_scan_from(ectx->partition, rel, &ap.key);
-        if (cur) rc = delete_collected(ectx, s, rel, cur, &naffected, out, cap);
+        if (cur) rc = delete_collected(ectx, s, rel, cur, &naffected);
         break;
     }
 
     case AP_SCAN_BY_INDEX: {
         Cursor *cur = pm_scan_by_index(ectx->partition, rel, ap.col_idx, &ap.key);
-        if (cur) rc = delete_collected(ectx, s, rel, cur, &naffected, out, cap);
+        if (cur) rc = delete_collected(ectx, s, rel, cur, &naffected);
         break;
     }
 
     default: {
         Cursor *cur = pm_scan(ectx->partition, rel);
-        if (cur) rc = delete_collected(ectx, s, rel, cur, &naffected, out, cap);
+        if (cur) rc = delete_collected(ectx, s, rel, cur, &naffected);
         break;
     }
     }
@@ -580,7 +570,6 @@ int exec_delete(ExecContext *ectx,
 
     if (rc != MYDB_OK) return rc;
 
-    snprintf(out, cap, "OK  %zu row%s affected",
-             naffected, naffected == 1 ? "" : "s");
-    return MYDB_OK;
+    return sink_ok(ectx, "DELETE", (int64_t)naffected, "OK  %zu row%s affected",
+                   naffected, naffected == 1 ? "" : "s");
 }
