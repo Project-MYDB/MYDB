@@ -42,6 +42,21 @@ static void destroy_pool(BufferPool *bp)
 
 static void cleanup(void) { unlink(TEST_FILE); }
 
+/*
+ * Allocate a page on disk and write it as a real, empty page (page_init
+ * + checksum). bp_fetch_page verifies every page it reads, so a page
+ * left as the zeros disk_alloc_page writes would be refused (review
+ * finding 13).
+ */
+static void alloc_valid_page(DiskManager *dm, uint32_t *pno)
+{
+    uint8_t buf[PAGE_SIZE];
+    disk_alloc_page(dm, pno);
+    page_init(buf, *pno, PAGE_TYPE_DATA);
+    page_set_checksum(buf);
+    disk_write_page(dm, *pno, buf);
+}
+
 /* ------------------------------------------------------------------ */
 
 static void test_fetch_and_unpin(void)
@@ -56,7 +71,7 @@ static void test_fetch_and_unpin(void)
      * The page must be a valid page (init + checksum) because bp_fetch_page
      * verifies the checksum on read. */
     uint32_t pno;
-    disk_alloc_page(&dm, &pno); /* page 1 */
+    alloc_valid_page(&dm, &pno); /* page 1 */
     uint8_t wbuf[PAGE_SIZE];
     page_init(wbuf, pno, PAGE_TYPE_DATA);
     /* Stamp a recognisable pattern into the user-record region */
@@ -87,7 +102,7 @@ static void test_dirty_flush(void)
     DiskManager dm;
     disk_create(&dm, TEST_FILE);
     uint32_t pno;
-    disk_alloc_page(&dm, &pno);
+    alloc_valid_page(&dm, &pno);
 
     static BufferPool bp;
     init_pool(&bp, &dm, TABLE_ID);
@@ -120,7 +135,7 @@ static void test_cache_hit(void)
     DiskManager dm;
     disk_create(&dm, TEST_FILE);
     uint32_t pno;
-    disk_alloc_page(&dm, &pno);
+    alloc_valid_page(&dm, &pno);
 
     static BufferPool bp;
     init_pool(&bp, &dm, TABLE_ID);
@@ -149,7 +164,7 @@ static void test_lru_eviction(void)
     /* Allocate BUFFER_POOL_SIZE + 1 pages */
     for (int i = 0; i < BUFFER_POOL_SIZE + 1; i++) {
         uint32_t pno;
-        disk_alloc_page(&dm, &pno);
+        alloc_valid_page(&dm, &pno);
     }
 
     static BufferPool bp;
@@ -182,7 +197,7 @@ static void test_fill_from_frame0(void)
     disk_create(&dm, TEST_FILE);
     for (int i = 0; i < 3; i++) {
         uint32_t pno;
-        disk_alloc_page(&dm, &pno); /* pages 1, 2, 3 */
+        alloc_valid_page(&dm, &pno); /* pages 1, 2, 3 */
     }
 
     static BufferPool bp;
@@ -211,7 +226,7 @@ static void test_lru_order(void)
     disk_create(&dm, TEST_FILE);
     for (int i = 0; i < BUFFER_POOL_SIZE + 2; i++) {
         uint32_t pno;
-        disk_alloc_page(&dm, &pno);   /* pages 1 .. N+2 */
+        alloc_valid_page(&dm, &pno);   /* pages 1 .. N+2 */
     }
 
     static BufferPool bp;
@@ -273,7 +288,7 @@ static void test_failed_load_empties_victim(void)
     disk_create(&dm, TEST_FILE);
     for (int i = 0; i < BUFFER_POOL_SIZE + 1; i++) {
         uint32_t pno;
-        disk_alloc_page(&dm, &pno);   /* pages 1 .. N+1, zeroed */
+        alloc_valid_page(&dm, &pno);   /* pages 1 .. N+1 */
     }
 
     uint8_t buf[PAGE_SIZE];
@@ -323,7 +338,7 @@ static void test_evict_table_clears_hash(void)
     DiskManager dm;
     disk_create(&dm, TEST_FILE);
     uint32_t pno;
-    disk_alloc_page(&dm, &pno);   /* page 1 */
+    alloc_valid_page(&dm, &pno);   /* page 1 */
 
     static BufferPool bp;
     init_pool(&bp, &dm, 7);
@@ -457,7 +472,7 @@ static void test_two_tables_write_to_own_files(void)
     disk_create(&dm_b, path_b);
     const uint32_t N = BUFFER_POOL_SIZE;   /* pages per table: 2N > the pool */
     uint32_t pno;
-    for (uint32_t i = 0; i < N; i++) { disk_alloc_page(&dm_a, &pno); disk_alloc_page(&dm_b, &pno); }
+    for (uint32_t i = 0; i < N; i++) { alloc_valid_page(&dm_a, &pno); alloc_valid_page(&dm_b, &pno); }
 
     static BufferPool bp;
     mydb_hash_table_init(&files, 6);
@@ -500,6 +515,88 @@ static void test_two_tables_write_to_own_files(void)
 
 /* ------------------------------------------------------------------ */
 
+/*
+ * Review finding 13: bp_fetch_page verifies every page. A page that
+ * reads as all zeros (wiped on disk, or never written) is refused, not
+ * taken as an empty page.
+ */
+static void test_zero_page_refused(void)
+{
+    printf("\n[test_zero_page_refused]\n");
+    cleanup();
+
+    DiskManager dm;
+    disk_create(&dm, TEST_FILE);
+    static BufferPool bp;
+    init_pool(&bp, &dm, TABLE_ID);
+
+    uint32_t pno;
+    uint8_t *p = bp_alloc_page(&bp, TABLE_ID, &pno);
+    page_init(p, pno, PAGE_TYPE_DATA);
+    memset(p + USER_RECORDS_OFFSET, 0x5A, 256);
+    bp_unpin_page(&bp, TABLE_ID, pno, 1);
+    CHECK(bp_flush_page(&bp, TABLE_ID, pno) == MYDB_OK, "page written");
+    bp_evict_table(&bp, TABLE_ID);
+    CHECK(bp_fetch_page(&bp, TABLE_ID, pno) != NULL, "the written page reads back");
+    bp_unpin_page(&bp, TABLE_ID, pno, 0);
+    bp_evict_table(&bp, TABLE_ID);
+
+    /* wipe it on disk */
+    uint8_t zeros[PAGE_SIZE];
+    memset(zeros, 0, PAGE_SIZE);
+    disk_write_page(&dm, pno, zeros);
+    CHECK(bp_fetch_page(&bp, TABLE_ID, pno) == NULL, "a page of zeros is refused");
+    CHECK(bp.num_valid == 0, "and no frame holds it");
+
+    disk_close(&dm);
+    destroy_pool(&bp);
+}
+
+/*
+ * Review finding 13: bp_alloc_page makes the new page in the pool, zeroed
+ * and dirty, without reading it from disk. Being dirty, it is written
+ * (with a checksum) even if the caller unpins it clean.
+ */
+static void test_alloc_page_made_in_pool(void)
+{
+    printf("\n[test_alloc_page_made_in_pool]\n");
+    cleanup();
+
+    DiskManager dm;
+    disk_create(&dm, TEST_FILE);
+    static BufferPool bp;
+    init_pool(&bp, &dm, TABLE_ID);
+
+    /* leave junk in every frame's bytes, so a zeroed frame is not luck */
+    for (int i = 0; i < BUFFER_POOL_SIZE; i++)
+        memset(bp.pages[i], 0xAA, PAGE_SIZE);
+
+    uint32_t pno;
+    uint8_t *p = bp_alloc_page(&bp, TABLE_ID, &pno);
+    int zero = (p != NULL);
+    for (int i = 0; zero && i < PAGE_SIZE; i++)
+        if (p[i] != 0) zero = 0;
+    CHECK(zero, "the new frame is all zeros");
+
+    int fi = mydb_hash_table_find_frame(&bp.page_hash, TABLE_ID, pno);
+    CHECK(fi >= 0 && bp.keys[fi].is_dirty && bp.keys[fi].pin_count == 1,
+          "it is keyed, pinned once, and dirty");
+
+    page_init(p, pno, PAGE_TYPE_INDEX);
+    bp_unpin_page(&bp, TABLE_ID, pno, 0);   /* unpinned clean */
+    CHECK(bp_flush_dirty_all(&bp) == MYDB_OK, "flush");
+
+    uint8_t rbuf[PAGE_SIZE];
+    disk_read_page(&dm, pno, rbuf);
+    PageHeader h;
+    page_read_header(rbuf, &h);
+    CHECK(page_verify_checksum(rbuf) == MYDB_OK && h.page_no == pno &&
+          h.page_type == PAGE_TYPE_INDEX, "it was written, with a valid checksum");
+
+    disk_close(&dm);
+    destroy_pool(&bp);
+}
+
 int main(void)
 {
     printf("=== test_buffer_pool ===\n");
@@ -517,6 +614,8 @@ int main(void)
     test_page0_rejected();
     test_alloc_page();
     test_two_tables_write_to_own_files();
+    test_zero_page_refused();
+    test_alloc_page_made_in_pool();
 
     printf("\nResults: %d/%d passed\n", tests_passed, tests_run);
     cleanup();

@@ -2,7 +2,6 @@
 #include "checksum.h"
 #include <string.h>
 #include <stdint.h>
-#include <stdio.h>
 
 /* ------------------------------------------------------------------ */
 /*  Record header encode/decode (5 bytes on disk)                     */
@@ -140,8 +139,6 @@ int page_verify_checksum(const uint8_t *page)
 {
     uint32_t stored  = get32(page);
     uint32_t computed = crc32c(page + 4, PAGE_SIZE - 4 - PAGE_TRAILER_SIZE);
-    //printf("Stored: %u\n", stored);
-    //printf("Computed %u", computed);
     return (stored == computed) ? MYDB_OK : MYDB_ERR;
 }
 
@@ -397,53 +394,6 @@ int page_delete_record(uint8_t *page, uint16_t slot_no)
     return MYDB_OK;
 }
 
-
-
-
-
-void print_page_header(const PageHeader *hdr)
-{
-    printf("PageHeader\n");
-    printf("{\n");
-
-    printf("  checksum       = %u   (size = %zu bytes)\n",
-           hdr->checksum, sizeof(hdr->checksum));
-
-    printf("  page_no        = %u   (size = %zu bytes)\n",
-           hdr->page_no, sizeof(hdr->page_no));
-
-    printf("  prev_page      = %u   (size = %zu bytes)\n",
-           hdr->prev_page, sizeof(hdr->prev_page));
-
-    printf("  next_page      = %u   (size = %zu bytes)\n",
-           hdr->next_page, sizeof(hdr->next_page));
-
-    printf("  lsn            = %llu (size = %zu bytes)\n",
-           (unsigned long long)hdr->lsn,
-           sizeof(hdr->lsn));
-
-    printf("  page_type      = %u   (size = %zu bytes)\n",
-           hdr->page_type, sizeof(hdr->page_type));
-
-    printf("  num_records    = %u   (size = %zu bytes)\n",
-           hdr->num_records, sizeof(hdr->num_records));
-
-    printf("  free_offset    = %u   (size = %zu bytes)\n",
-           hdr->free_offset, sizeof(hdr->free_offset));
-
-    printf("  garbage_offset = %u   (size = %zu bytes)\n",
-           hdr->garbage_offset, sizeof(hdr->garbage_offset));
-
-    printf("  num_dir_slots  = %u   (size = %zu bytes)\n",
-           hdr->num_dir_slots, sizeof(hdr->num_dir_slots));
-
-    printf("}\n");
-
-    printf("sizeof(PageHeader) = %zu bytes\n", sizeof(PageHeader));
-
-    /* Serialized on-disk header size */
-    printf("serialized header size = %u bytes\n", 38u);
-}
 /*
  * Compute the size of the record at data_offset `doff` in O(1).
  *
@@ -455,11 +405,9 @@ void print_page_header(const PageHeader *hdr)
  */
 static uint16_t record_phys_size(const uint8_t *page, uint16_t doff)
 {
-    //printf("\n=== record_phys_size() ===\n");
-    /* Read and print page header */
+    /* Read the page header (the record format depends on the page type) */
     PageHeader hdr;
     page_read_header(page, &hdr);
-    //print_page_header(&hdr);
 
     /* Compute record pointer */
     const uint8_t *rec = page + doff;
@@ -470,14 +418,12 @@ static uint16_t record_phys_size(const uint8_t *page, uint16_t doff)
     /* INTERNAL page */
     if (hdr.page_type == PAGE_TYPE_INTERNAL) {
         uint16_t result = (uint16_t)(2 + klen + 4);
-        /* printf("Physical size = 2 + %u + 4 = %u\n", klen, result); */
         return result;
     }
 
     /* INDEX page: [klen:2][key][pk], klen covers both (T-033, T-036) */
     if (hdr.page_type == PAGE_TYPE_INDEX) {
         uint16_t result = (uint16_t)(2 + klen);
-        /* printf("Physical size = 2 + %u = %u\n", klen, result); */
         return result;
     }
 
@@ -485,8 +431,6 @@ static uint16_t record_phys_size(const uint8_t *page, uint16_t doff)
                      rec[3 + klen];
 
     uint16_t result = (uint16_t)(4 + klen + vlen);
-
-    /* printf("Physical size = 4 + %u + %u = %u\n", klen, vlen, result); */
 
     return result;
 }

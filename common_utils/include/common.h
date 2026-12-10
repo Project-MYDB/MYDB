@@ -153,7 +153,7 @@ typedef enum {
     PAGE_TYPE_DATA     = 0,  /* clustered leaf — [klen][key][vlen][val] */
     PAGE_TYPE_INTERNAL = 1,  /* internal B+ Tree node — [klen][key][child_page_no] */
     PAGE_TYPE_META     = 2,  /* page 0 of each file — file header */
-    PAGE_TYPE_INDEX    = 3   /* secondary index leaf — [klen][key][page_no][slot_no] */
+    PAGE_TYPE_INDEX    = 3   /* secondary index leaf — [klen][key][pk]; klen covers key + pk (T-033) */
 } PageType;
 
 /* ------------------------------------------------------------------ */
