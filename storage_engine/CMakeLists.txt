@@ -2,6 +2,8 @@ add_library(storage_engine STATIC
     src/disk_manager.c
     src/page.c
     src/buffer_pool.c
+    src/bp_latch.c
+    src/bp_hash_lock.c
     src/btree.c
     src/relation_def.c
     src/storage.c
@@ -26,6 +28,7 @@ target_include_directories(storage_engine PUBLIC
 
 target_link_libraries(storage_engine PUBLIC
     common_utils
+    Threads::Threads   # bp_latch: futex system call, threaded tests
 )
 
 target_compile_options(storage_engine PRIVATE -Wall -Wextra -Wpedantic)

@@ -20,8 +20,8 @@
  *   // ... read or modify page ...
  *   bp_unpin_page(bp, table_id, page_no, dirty_flag);
  *
- * A page stays in a frame until evicted. It cannot be evicted while
- * pin_count > 0. Always unpin after you are done with a page.
+ * A page stays in a frame until evicted. It cannot be evicted while it
+ * is pinned (pin count in the frame's state word, bp_frame.h). Always unpin after you are done with a page.
  *
  * NOTE: page_no == 0 is reserved for the FileHeader and must NOT be
  * fetched through the buffer pool. Use disk_read_header() directly.
@@ -43,21 +43,19 @@
  */
 
 /*
- * The fields a lookup reads. 16 bytes and 16-byte aligned, so no key is
- * split across two cache lines. alignas(16) also makes BufferPool,
- * StorageEngine and PartitionCtx 16-aligned, so keys[] starts on a 16-byte
- * boundary wherever the pool is embedded (calloc gives 16-byte alignment).
+ * The fields a lookup reads: the frame's state word (pin count + flags),
+ * which page it holds, its oldest unflushed LSN and its page latch, in one
+ * 64-byte cache line. Defined in bp_frame.h, which only C files include:
+ * the key uses _Atomic, which C++ does not accept, and the execution
+ * engine (C++) reaches this header through storage.h. Here it is only a
+ * name, and BufferPool holds a pointer to the keys, so C++ can still
+ * size BufferPool.
  */
-typedef struct {
-    alignas(16) uint32_t page_no;         /* which page is loaded here */
-    int32_t      table_id;        /* which table this page belongs to */
-    uint16_t     pin_count;       /* >0 means in use, cannot be evicted */
-    uint8_t      is_dirty;        /* 1 = modified since last flush */
-    uint8_t      is_valid;        /* 1 = frame holds a real page */
-    uint32_t     reserved;        /* pads the key to 16 bytes */
-} BPFrameKey;
+typedef struct BPFrameKey BPFrameKey;
 
-static_assert(sizeof(BPFrameKey) == 16, "BPFrameKey must stay 16 bytes");
+/* One lock per 16 slots of the page hash (bp_hash_lock.h), defined there
+ * for C only, for the same reason as BPFrameKey. */
+typedef struct BPHashLock BPHashLock;
 
 /* OS page size the frame bytes are aligned to (see pages[] below). */
 #define BP_PAGE_ALIGN 4096
@@ -74,7 +72,9 @@ static_assert((1 << BP_HASH_BITS) >= 2 * BUFFER_POOL_SIZE,
 
 /* The buffer pool — BUFFER_POOL_SIZE frames, LRU eviction */
 typedef struct {
-    BPFrameKey   keys[BUFFER_POOL_SIZE];
+    /* BUFFER_POOL_SIZE keys, one 64-byte line each (bp_frame.h).
+     * Allocated 64-byte aligned by bp_init, freed by bp_destroy. */
+    BPFrameKey  *keys;
     /* raw page bytes; bp_init does not zero them, a load overwrites them.
      * Aligned to the OS page (4 KB), so each 16 KB frame covers exactly 4
      * OS pages, not 5. This makes BufferPool, StorageEngine and
@@ -95,32 +95,39 @@ typedef struct {
     MydbLruList   lru;
     /*
      * (table_id, page_no) -> frame, for every valid frame (T-017).
-     * Holds exactly the frames with keys[i].is_valid == 1. Its slots are
+     * Holds exactly the frames with BP_FRAME_VALID set. Its slots are
      * allocated by bp_init, freed by bp_destroy. See mydb_hash_table.h.
      */
     MydbHashTable page_hash;
-    int      num_valid; /* number of frames currently in use */
+    /*
+     * The page hash's bucket locks, one per 16 slots: 512 for 8192 slots.
+     * Every find, add and remove of page_hash runs under them
+     * (bp_hash_walk_lock). Allocated by bp_init, freed by bp_destroy.
+     */
+    BPHashLock   *hash_locks;
 } BufferPool;
 
 /* ------------------------------------------------------------------ */
 /*  Functions                                                           */
 /* ------------------------------------------------------------------ */
 
-/* Zero the frame keys, allocate and fill the LRU list, allocate the page
- * hash, and keep `files` (the owner's table_id -> DiskManager* table,
- * see "Files" above; it must outlive the pool). The page bytes are not
+/* Allocate the frame keys (all clear, each latch set up), allocate and
+ * fill the LRU list, allocate the page hash and its bucket locks, and keep `files` (the
+ * owner's table_id -> DiskManager* table, see "Files" above; it must
+ * outlive the pool). The page bytes are not
  * zeroed: a frame is only read after a load fills it. Returns MYDB_ERR
  * if files is NULL or an allocation fails (nothing is left allocated
  * then). Call bp_destroy before calling it again on the same pool, or
- * the old list and hash leak. */
+ * the old keys, list, hash and locks leak. */
 int bp_init(BufferPool *bp, const MydbHashTable *files);
 
-/* Free the LRU list and the page hash. Does not flush: the caller
- * flushes first if dirty pages should be kept. Safe to call twice. */
+/* Free the frame keys, the LRU list, the page hash and its bucket locks.
+ * Does not flush: the caller flushes first if dirty pages should be
+ * kept. Safe to call twice. */
 void bp_destroy(BufferPool *bp);
 
 /*
- * Fetch a page. On hit: increments pin_count, moves to MRU, returns
+ * Fetch a page. On hit: adds a pin, moves to MRU, returns
  * pointer to frame data. On miss: evicts the LRU unpinned frame (flushing
  * it first if dirty), loads the page from disk, verifies its checksum,
  * pins it.
