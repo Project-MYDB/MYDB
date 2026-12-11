@@ -1,5 +1,8 @@
 #include "buffer_pool.h"
+#include "bp_frame.h"
+#include "bp_hash_lock.h"
 #include "page.h"
+#include <stdlib.h>
 #include <string.h>
 
 /* ------------------------------------------------------------------ */
@@ -13,13 +16,13 @@
 
 /*
  * Find a victim frame for eviction: scan from the LRU end toward MRU,
- * return the first frame with pin_count == 0. Returns -1 if all pinned.
+ * return the first frame with no pin. Returns -1 if all pinned.
  */
 static int lru_find_victim(BufferPool *bp)
 {
     for (int fi = bp->lru.tail; fi != MYDB_LRU_LIST_NONE; fi = bp->lru.prev[fi]) {
-        if (!bp->keys[fi].is_valid) return fi;       /* empty frame */
-        if (bp->keys[fi].pin_count == 0) return fi;  /* unpinned */
+        if (!bp_frame_has(&bp->keys[fi], BP_FRAME_VALID)) return fi;  /* empty frame */
+        if (bp_frame_get_pin_count(&bp->keys[fi]) == 0) return fi;            /* unpinned */
     }
     return -1; /* all frames are pinned */
 }
@@ -27,10 +30,33 @@ static int lru_find_victim(BufferPool *bp)
 /* ------------------------------------------------------------------ */
 /*  Find a frame that holds (table_id, page_no). Returns -1 on miss.  */
 /*  A hash lookup of a few slots, not a walk over every frame (T-017). */
+/*  The buckets the lookup walks are held in S while it reads them;   */
+/*  the walk stops at the key (bp_hash_find_frame).                    */
 /* ------------------------------------------------------------------ */
 static int find_frame(BufferPool *bp, int table_id, uint32_t page_no)
 {
-    return mydb_hash_table_find_frame(&bp->page_hash, table_id, page_no);   /* -1 on miss */
+    BPHashWalk w;
+    int fi = bp_hash_find_frame(&bp->page_hash, bp->hash_locks, table_id, page_no, &w);   /* -1 on miss */
+    bp_hash_walk_unlock(bp->hash_locks, &w);
+    return fi;
+}
+
+/* Add or remove (table_id, page_no) in the page hash, with the buckets
+ * its walk passes held in X. */
+static void hash_add(BufferPool *bp, int table_id, uint32_t page_no, int fi)
+{
+    BPHashWalk w;
+    bp_hash_walk_lock(&bp->page_hash, bp->hash_locks, table_id, page_no, true, &w);
+    mydb_hash_table_add_frame(&bp->page_hash, table_id, page_no, fi);
+    bp_hash_walk_unlock(bp->hash_locks, &w);
+}
+
+static void hash_remove(BufferPool *bp, int table_id, uint32_t page_no)
+{
+    BPHashWalk w;
+    bp_hash_walk_lock(&bp->page_hash, bp->hash_locks, table_id, page_no, true, &w);
+    mydb_hash_table_remove(&bp->page_hash, table_id, page_no);
+    bp_hash_walk_unlock(bp->hash_locks, &w);
 }
 
 /*
@@ -45,7 +71,7 @@ static DiskManager *file_of(const BufferPool *bp, int table_id)
 
 /*
  * Write frame fi to its table's file, with a fresh checksum. Does not
- * touch is_dirty: the caller clears it on success and leaves it set on
+ * touch DIRTY: the caller clears it on success and leaves it set on
  * failure, so a later flush can retry the page.
  */
 static int write_frame(BufferPool *bp, int fi)
@@ -57,19 +83,31 @@ static int write_frame(BufferPool *bp, int fi)
     return disk_write_page(dm, k->page_no, bp->pages[fi]);
 }
 
+/* The frame's write reached disk: it is clean now. */
+static void bp_mark_clean(BPFrameKey *k)
+{
+    atomic_store_explicit(&k->oldest_modification, 0, memory_order_release);
+    atomic_fetch_and_explicit(&k->state, ~BP_FRAME_DIRTY, memory_order_release);
+}
+
 /*
- * Clear frame fi: clear its key (is_valid = 0) and remove its entry from
- * the hash table, so no lookup finds the old page in it. The page bytes
- * are not touched; a later load overwrites them. The frame keeps its
- * place in the LRU list; lru_find_victim() takes such frames first.
+ * Clear frame fi: clear its state (no VALID, no pin, no flags), its page
+ * identity and its oldest LSN, and remove its entry from the hash table,
+ * so no lookup finds the old page in it. The latch is left alone: it is
+ * never reset while the pool lives, because another thread may be using
+ * it (bp_latch.h), so the key is not memset any more. The page bytes are
+ * not touched; a later load overwrites them. The frame keeps its place in
+ * the LRU list; lru_find_victim() takes such frames first.
  */
 static void bp_clear_frame(BufferPool *bp, int fi)
 {
     BPFrameKey *k = &bp->keys[fi];
-    if (!k->is_valid) return;
-    mydb_hash_table_remove(&bp->page_hash, k->table_id, k->page_no);
-    memset(k, 0, sizeof(BPFrameKey));
-    bp->num_valid--;
+    if (!bp_frame_has(k, BP_FRAME_VALID)) return;
+    hash_remove(bp, k->table_id, k->page_no);
+    atomic_store_explicit(&k->state, 0, memory_order_release);
+    k->page_no  = 0;
+    k->table_id = 0;
+    atomic_store_explicit(&k->oldest_modification, 0, memory_order_relaxed);
 }
 
 /*
@@ -89,8 +127,8 @@ static int bp_acquire_frame(BufferPool *bp)
      * caller's table is possibly a different one, and its file would get
      * the victim's bytes.
      */
-    const BPFrameKey *k = &bp->keys[victim];
-    if (k->is_valid && k->is_dirty) {
+    BPFrameKey *k = &bp->keys[victim];
+    if (bp_frame_has(k, BP_FRAME_VALID | BP_FRAME_DIRTY)) {
         if (write_frame(bp, victim) != MYDB_OK)
             return -1;
     }
@@ -111,15 +149,16 @@ static void bp_set_frame_page(BufferPool *bp, int fi, int table_id,
                               uint32_t page_no, int dirty)
 {
     BPFrameKey *k = &bp->keys[fi];
-    k->page_no   = page_no;
-    k->table_id  = table_id;
-    k->pin_count = 1;
-    k->is_dirty  = (uint8_t)dirty;
-    k->is_valid  = 1;
-    mydb_hash_table_add_frame(&bp->page_hash, table_id, page_no, fi);
+    k->page_no  = page_no;
+    k->table_id = table_id;
+    /* the bytes are already in the frame (read, or zeroed by alloc), so
+     * VALID and BYTES_VALID go on together; splitting them comes with the
+     * miss path, where the page is put in the hash before it is read */
+    uint64_t st = BP_FRAME_VALID | BP_FRAME_BYTES_VALID | BP_FRAME_PIN_ONE;
+    if (dirty) st |= BP_FRAME_DIRTY;
+    atomic_store_explicit(&k->state, st, memory_order_release);
+    hash_add(bp, table_id, page_no, fi);
 
-    /* the frame was emptied by bp_acquire_frame, so this counts it once */
-    bp->num_valid++;
     mydb_lru_list_move_to_front(&bp->lru, fi);   /* promotes it to MRU */
 }
 
@@ -132,16 +171,42 @@ int bp_init(BufferPool *bp, const MydbHashTable *files)
     if (!files) return MYDB_ERR;
     bp->files = files;
     /*
-     * Zero the keys, but not the page bytes (T-015).
+     * Clear the keys, but not the page bytes (T-015).
      * Zeroing pages[] would touch the whole pool (64 MB) at start-up, so
      * even an idle partition would use its full pool in RAM. A frame is
      * only read after a load fills it, so its bytes need no clearing.
+     * The keys are allocated here, one 64-byte line each, all clear, and
+     * each latch is set up once for the life of the pool.
      */
-    memset(bp->keys, 0, sizeof(bp->keys));
-    bp->num_valid = 0;
+    bp->keys = aligned_alloc(alignof(BPFrameKey), BUFFER_POOL_SIZE * sizeof(BPFrameKey));
+    if (!bp->keys) return MYDB_ERR;
+    for (int f = 0; f < BUFFER_POOL_SIZE; f++) {
+        BPFrameKey *k = &bp->keys[f];
+        atomic_init(&k->state, 0);
+        k->page_no  = 0;
+        k->table_id = 0;
+        atomic_init(&k->oldest_modification, 0);
+        bp_latch_init(&k->latch);
+        memset(k->pad, 0, sizeof(k->pad));
+    }
     /* no frame is valid, so no entries */
-    if (mydb_hash_table_init(&bp->page_hash, BP_HASH_BITS) != MYDB_OK)
+    if (mydb_hash_table_init(&bp->page_hash, BP_HASH_BITS) != MYDB_OK) {
+        free(bp->keys);
+        bp->keys = NULL;
         return MYDB_ERR;
+    }
+
+    /* One bucket lock per 16 hash slots, each on its own cache line. */
+    uint32_t nb = bp_hash_num_buckets(&bp->page_hash);
+    bp->hash_locks = aligned_alloc(alignof(BPHashLock), nb * sizeof(BPHashLock));
+    if (!bp->hash_locks) {
+        mydb_hash_table_destroy(&bp->page_hash);
+        free(bp->keys);
+        bp->keys = NULL;
+        return MYDB_ERR;
+    }
+    for (uint32_t b = 0; b < nb; b++)
+        atomic_init(&bp->hash_locks[b].word, 0);
 
     /*
      * Initialise LRU list back to front: head N-1, N-2, ..., tail 0.
@@ -152,7 +217,11 @@ int bp_init(BufferPool *bp, const MydbHashTable *files)
      * is a hash lookup now (T-017); the fill order is kept, it costs nothing.
      */
     if (mydb_lru_list_init(&bp->lru, BUFFER_POOL_SIZE) != MYDB_OK) {
+        free(bp->hash_locks);
+        bp->hash_locks = NULL;
         mydb_hash_table_destroy(&bp->page_hash);
+        free(bp->keys);
+        bp->keys = NULL;
         return MYDB_ERR;
     }
     for (int f = 0; f < BUFFER_POOL_SIZE; f++)
@@ -162,6 +231,10 @@ int bp_init(BufferPool *bp, const MydbHashTable *files)
 
 void bp_destroy(BufferPool *bp)
 {
+    free(bp->keys);
+    bp->keys = NULL;   /* so a second call frees nothing */
+    free(bp->hash_locks);
+    bp->hash_locks = NULL;
     mydb_lru_list_destroy(&bp->lru);
     mydb_hash_table_destroy(&bp->page_hash);
 }
@@ -174,7 +247,7 @@ uint8_t *bp_fetch_page(BufferPool *bp, int table_id, uint32_t page_no)
     /* Cache hit */
     int fi = find_frame(bp, table_id, page_no);
     if (fi >= 0) {
-        bp->keys[fi].pin_count++;
+        atomic_fetch_add_explicit(&bp->keys[fi].state, BP_FRAME_PIN_ONE, memory_order_acquire);
         mydb_lru_list_move_to_front(&bp->lru, fi);
         return bp->pages[fi];
     }
@@ -209,10 +282,13 @@ int bp_unpin_page(BufferPool *bp, int table_id, uint32_t page_no, int dirty)
 {
     int fi = find_frame(bp, table_id, page_no);
     if (fi < 0) return MYDB_ERR;
-    if (bp->keys[fi].pin_count == 0) return MYDB_ERR;
+    BPFrameKey *k = &bp->keys[fi];
+    if (bp_frame_get_pin_count(k) == 0) return MYDB_ERR;
 
-    bp->keys[fi].pin_count--;
-    if (dirty) bp->keys[fi].is_dirty = 1;
+    /* DIRTY before the unpin: once the pin is gone the frame may be
+     * chosen as a victim, and it must already show it needs a write */
+    if (dirty) atomic_fetch_or_explicit(&k->state, BP_FRAME_DIRTY, memory_order_release);
+    atomic_fetch_sub_explicit(&k->state, BP_FRAME_PIN_ONE, memory_order_release);
     return MYDB_OK;
 }
 
@@ -222,10 +298,10 @@ int bp_flush_page(BufferPool *bp, int table_id, uint32_t page_no)
     if (fi < 0) return MYDB_OK; /* not in cache — nothing to flush */
 
     BPFrameKey *k = &bp->keys[fi];
-    if (k->is_dirty) {
+    if (bp_frame_has(k, BP_FRAME_DIRTY)) {
         if (write_frame(bp, fi) != MYDB_OK)
             return MYDB_ERR;
-        k->is_dirty = 0;
+        bp_mark_clean(k);
     }
     return MYDB_OK;
 }
@@ -241,16 +317,16 @@ int bp_flush_table(BufferPool *bp, int table_id)
     int rc = MYDB_OK;
     for (int i = 0; i < BUFFER_POOL_SIZE; i++) {
         BPFrameKey *k = &bp->keys[i];
-        if (!k->is_valid) continue;
+        if (!bp_frame_has(k, BP_FRAME_VALID)) continue;
         if (k->table_id != table_id) continue;
-        if (!k->is_dirty) continue;
+        if (!bp_frame_has(k, BP_FRAME_DIRTY)) continue;
 
         if (write_frame(bp, i) != MYDB_OK) {
             rc = MYDB_ERR;
-            /* leave is_dirty = 1 so a later flush can retry this page */
+            /* leave DIRTY set so a later flush can retry this page */
             continue;
         }
-        k->is_dirty = 0;
+        bp_mark_clean(k);
     }
     return rc;
 }
@@ -260,13 +336,13 @@ int bp_flush_dirty_all(BufferPool *bp)
     int rc = MYDB_OK;
     for (int i = 0; i < BUFFER_POOL_SIZE; i++) {
         BPFrameKey *k = &bp->keys[i];
-        if (!k->is_valid || !k->is_dirty) continue;
+        if (!bp_frame_has(k, BP_FRAME_VALID | BP_FRAME_DIRTY)) continue;
 
         if (write_frame(bp, i) != MYDB_OK) {
             rc = MYDB_ERR;
             continue;
         }
-        k->is_dirty = 0;
+        bp_mark_clean(k);
     }
     return rc;
 }
@@ -299,9 +375,10 @@ uint8_t *bp_alloc_page(BufferPool *bp, int table_id, uint32_t *page_no)
 int bp_evict_table(BufferPool *bp, int table_id)
 {
     for (int i = 0; i < BUFFER_POOL_SIZE; i++) {
-        if (!bp->keys[i].is_valid) continue;
-        if (bp->keys[i].table_id != table_id) continue;
-        if (bp->keys[i].pin_count > 0) return MYDB_ERR; /* still in use */
+        BPFrameKey *k = &bp->keys[i];
+        if (!bp_frame_has(k, BP_FRAME_VALID)) continue;
+        if (k->table_id != table_id) continue;
+        if (bp_frame_get_pin_count(k) > 0) return MYDB_ERR; /* still in use */
 
         /* Evict: just invalidate — caller must flush first.
          * Only the key and hash entry are cleared (there is no DM

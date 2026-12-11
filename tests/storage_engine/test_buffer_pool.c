@@ -4,8 +4,10 @@
 #include <assert.h>
 #include <stdlib.h>
 #include <stdint.h>
+#include <stddef.h>
 
 #include "buffer_pool.h"
+#include "bp_frame.h"
 #include "page.h"
 #include "storage.h"
 
@@ -32,6 +34,15 @@ static void destroy_pool(BufferPool *bp)
 {
     bp_destroy(bp);
     mydb_hash_table_destroy(&files);
+}
+
+/* Frames holding a page (VALID set); replaces the old bp->num_valid. */
+static int count_valid(BufferPool *bp)
+{
+    int n = 0;
+    for (int i = 0; i < BUFFER_POOL_SIZE; i++)
+        if (bp_frame_has(&bp->keys[i], BP_FRAME_VALID)) n++;
+    return n;
 }
 
 #define CHECK(cond, msg) do { \
@@ -314,7 +325,7 @@ static void test_failed_load_empties_victim(void)
 
     CHECK(bp_fetch_page(&bp, TABLE_ID, bad) == NULL,
           "fetch of the corrupt page fails");
-    CHECK(bp.keys[0].is_valid == 0 && bp.num_valid == BUFFER_POOL_SIZE - 1,
+    CHECK(!bp_frame_has(&bp.keys[0], BP_FRAME_VALID) && count_valid(&bp) == BUFFER_POOL_SIZE - 1,
           "the victim frame is left empty");
 
     uint8_t *p1 = bp_fetch_page(&bp, TABLE_ID, 1);
@@ -345,7 +356,7 @@ static void test_evict_table_clears_hash(void)
 
     bp_fetch_page(&bp, 7, 1);
     bp_unpin_page(&bp, 7, 1, 0);
-    CHECK(bp_evict_table(&bp, 7) == MYDB_OK && bp.num_valid == 0,
+    CHECK(bp_evict_table(&bp, 7) == MYDB_OK && count_valid(&bp) == 0,
           "evict table empties its frame");
     CHECK(bp_unpin_page(&bp, 7, 1, 0) == MYDB_ERR,
           "the evicted page is no longer found");
@@ -371,8 +382,8 @@ static void test_storage_init_on_garbage(void)
 
     int keys_clear = 1;
     for (int i = 0; i < BUFFER_POOL_SIZE; i++)
-        if (se->bp.keys[i].is_valid || se->bp.keys[i].is_dirty) keys_clear = 0;
-    CHECK(keys_clear && se->bp.num_valid == 0, "buffer pool keys are cleared");
+        if (atomic_load(&se->bp.keys[i].state) != 0) keys_clear = 0;
+    CHECK(keys_clear, "buffer pool keys are cleared");
     CHECK(se->bp.lru.head == BUFFER_POOL_SIZE - 1 && se->bp.lru.tail == 0,
           "LRU list is set up");
     CHECK((uintptr_t)se->bp.pages[0] % BP_PAGE_ALIGN == 0 &&
@@ -383,7 +394,9 @@ static void test_storage_init_on_garbage(void)
     free(se);
 }
 
-/* bp_init clears the keys but leaves the page bytes alone (T-015). */
+/* bp_init clears the keys but leaves the page bytes alone (T-015). The
+ * keys are allocated by bp_init now, so there are none to dirty before
+ * it: check every key comes out clear, with its latch free. */
 static void test_init_keeps_page_bytes(void)
 {
     printf("\n[test_init_keeps_page_bytes]\n");
@@ -391,11 +404,19 @@ static void test_init_keeps_page_bytes(void)
     static BufferPool bp;
     memset(bp.pages[0], 0xAA, PAGE_SIZE);
     memset(bp.pages[BUFFER_POOL_SIZE - 1], 0xAA, PAGE_SIZE);
-    bp.keys[0].is_valid = 1;
 
     init_pool(&bp, NULL, 0);
 
-    CHECK(bp.keys[0].is_valid == 0, "bp_init clears the frame keys");
+    int clear = 1;
+    for (int i = 0; i < BUFFER_POOL_SIZE; i++) {
+        BPFrameKey *k = &bp.keys[i];
+        if (atomic_load(&k->state) != 0 || k->page_no != 0 || k->table_id != 0 ||
+            atomic_load(&k->oldest_modification) != 0 ||
+            atomic_load(&k->latch.writer) != 0 || atomic_load(&k->latch.readers) != 0)
+            clear = 0;
+    }
+    CHECK(clear, "bp_init clears the frame keys and sets up each latch");
+    CHECK((uintptr_t)bp.keys % 64 == 0, "keys start on a 64-byte cache line");
     CHECK(bp.pages[0][0] == 0xAA && bp.pages[0][PAGE_SIZE - 1] == 0xAA &&
           bp.pages[BUFFER_POOL_SIZE - 1][0] == 0xAA,
           "bp_init leaves the page bytes untouched");
@@ -546,7 +567,7 @@ static void test_zero_page_refused(void)
     memset(zeros, 0, PAGE_SIZE);
     disk_write_page(&dm, pno, zeros);
     CHECK(bp_fetch_page(&bp, TABLE_ID, pno) == NULL, "a page of zeros is refused");
-    CHECK(bp.num_valid == 0, "and no frame holds it");
+    CHECK(count_valid(&bp) == 0, "and no frame holds it");
 
     disk_close(&dm);
     destroy_pool(&bp);
@@ -579,7 +600,7 @@ static void test_alloc_page_made_in_pool(void)
     CHECK(zero, "the new frame is all zeros");
 
     int fi = mydb_hash_table_find_frame(&bp.page_hash, TABLE_ID, pno);
-    CHECK(fi >= 0 && bp.keys[fi].is_dirty && bp.keys[fi].pin_count == 1,
+    CHECK(fi >= 0 && bp_frame_has(&bp.keys[fi], BP_FRAME_DIRTY) && bp_frame_get_pin_count(&bp.keys[fi]) == 1,
           "it is keyed, pinned once, and dirty");
 
     page_init(p, pno, PAGE_TYPE_INDEX);
@@ -592,6 +613,84 @@ static void test_alloc_page_made_in_pool(void)
     page_read_header(rbuf, &h);
     CHECK(page_verify_checksum(rbuf) == MYDB_OK && h.page_no == pno &&
           h.page_type == PAGE_TYPE_INDEX, "it was written, with a valid checksum");
+
+    disk_close(&dm);
+    destroy_pool(&bp);
+}
+
+/* The state word through fetch, a second pin, unpin dirty, unpin and
+ * flush: pins and flags move as the old pin_count / is_dirty / is_valid
+ * did. */
+static void test_state_word(void)
+{
+    printf("\n[test_state_word]\n");
+    cleanup();
+
+    DiskManager dm;
+    disk_create(&dm, TEST_FILE);
+    uint32_t pno;
+    alloc_valid_page(&dm, &pno);   /* page 1 */
+
+    static BufferPool bp;
+    init_pool(&bp, &dm, TABLE_ID);
+
+    CHECK(sizeof(BPFrameKey) == 64 && offsetof(BPFrameKey, latch) == 24,
+          "the key is one 64-byte line with the latch at offset 24");
+
+    bp_fetch_page(&bp, TABLE_ID, pno);
+    int fi = mydb_hash_table_find_frame(&bp.page_hash, TABLE_ID, pno);
+    BPFrameKey *k = (fi >= 0) ? &bp.keys[fi] : &bp.keys[0];
+    CHECK(fi >= 0 && atomic_load(&k->state) == (BP_FRAME_VALID | BP_FRAME_BYTES_VALID | 1),
+          "a load: VALID and BYTES_VALID, one pin, not dirty");
+    CHECK(k->table_id == TABLE_ID && k->page_no == pno, "the key names the page");
+
+    bp_fetch_page(&bp, TABLE_ID, pno);
+    CHECK(bp_frame_get_pin_count(k) == 2, "a hit adds a pin");
+    bp_unpin_page(&bp, TABLE_ID, pno, 1);
+    CHECK(bp_frame_get_pin_count(k) == 1 && bp_frame_has(k, BP_FRAME_DIRTY), "unpin dirty: one pin left, DIRTY");
+    bp_unpin_page(&bp, TABLE_ID, pno, 0);
+    CHECK(bp_frame_get_pin_count(k) == 0 && bp_frame_has(k, BP_FRAME_DIRTY), "unpin clean keeps DIRTY");
+    CHECK(bp_unpin_page(&bp, TABLE_ID, pno, 0) == MYDB_ERR && bp_frame_get_pin_count(k) == 0,
+          "an unpin with no pin is refused and does not wrap the count");
+
+    CHECK(bp_flush_page(&bp, TABLE_ID, pno) == MYDB_OK &&
+          atomic_load(&k->state) == (BP_FRAME_VALID | BP_FRAME_BYTES_VALID) &&
+          atomic_load(&k->oldest_modification) == 0,
+          "flush clears DIRTY and keeps the page");
+
+    disk_close(&dm);
+    destroy_pool(&bp);
+}
+
+/* Clearing a frame (evict) clears its state and identity but never its
+ * latch: the latch lives as long as the pool, another thread may be
+ * using it (bp_latch.h). The old code memset the whole key. */
+static void test_clear_keeps_latch(void)
+{
+    printf("\n[test_clear_keeps_latch]\n");
+    cleanup();
+
+    DiskManager dm;
+    disk_create(&dm, TEST_FILE);
+    uint32_t pno;
+    alloc_valid_page(&dm, &pno);   /* page 1 */
+
+    static BufferPool bp;
+    init_pool(&bp, &dm, TABLE_ID);
+
+    bp_fetch_page(&bp, TABLE_ID, pno);
+    bp_unpin_page(&bp, TABLE_ID, pno, 0);
+    int fi = mydb_hash_table_find_frame(&bp.page_hash, TABLE_ID, pno);
+    BPFrameKey *k = (fi >= 0) ? &bp.keys[fi] : &bp.keys[0];
+
+    bp_latch_lock(&k->latch, BP_LATCH_S);
+    CHECK(bp_evict_table(&bp, TABLE_ID) == MYDB_OK, "evict the table");
+    CHECK(atomic_load(&k->state) == 0 && k->table_id == 0 && k->page_no == 0,
+          "the frame's state and identity are cleared");
+    CHECK(atomic_load(&k->latch.readers) == 1, "its latch still shows the S holder");
+    bp_latch_unlock(&k->latch, BP_LATCH_S);
+    CHECK(atomic_load(&k->latch.readers) == 0 && atomic_load(&k->latch.writer) == 0,
+          "and unlocks cleanly");
 
     disk_close(&dm);
     destroy_pool(&bp);
@@ -616,6 +715,8 @@ int main(void)
     test_two_tables_write_to_own_files();
     test_zero_page_refused();
     test_alloc_page_made_in_pool();
+    test_state_word();
+    test_clear_keeps_latch();
 
     printf("\nResults: %d/%d passed\n", tests_passed, tests_run);
     cleanup();
