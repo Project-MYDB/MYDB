@@ -20,11 +20,15 @@ extern "C" {
  * engine, reachable through the single bridge field `conn_id`.
  *
  * Slots are a fixed array — no malloc, no fragmentation.  MAX_SESSIONS
- * should not exceed the engine's MAX_CONNECTIONS; if it does, the extra
- * logins simply fail (pool full) and the session is dropped.
+ * may exceed the engine's MAX_CONNECTIONS; the extra logins simply fail
+ * (pool full).
  */
 
-#define MAX_SESSIONS  32
+/* More than the engine's MAX_CONNECTIONS (32), so that a client who finds
+ * the engine full is told so after logging in (PostgreSQL: 53300) rather
+ * than being dropped without a word because no session slot was free.  The
+ * surplus also holds connections that have not logged in yet. */
+#define MAX_SESSIONS  64
 
 typedef enum {
     SESSION_CONNECTING = 0,   /* accepted; handshake not sent yet      */
@@ -34,6 +38,13 @@ typedef enum {
     SESSION_CLOSING           /* QUIT received; cleanup in progress    */
 } SessionState;
 
+typedef enum {
+    PROTO_MYDB = 0,           /* MyDB protocol (the default)           */
+    PROTO_PG                  /* PostgreSQL wire protocol              */
+} SessionProto;
+
+struct PgConn;
+
 typedef struct {
     int          client_fd;              /* socket to this client; -1 if free */
     int          conn_id;                /* engine handle; -1 until auth      */
@@ -42,6 +53,8 @@ typedef struct {
     SessionState state;
     uint8_t      nonce[MYDB_NONCE_LEN];  /* auth challenge; zeroed after use  */
     bool         active;                 /* false = slot is free              */
+    SessionProto proto;                  /* set by the accepting listener     */
+    struct PgConn *pg;                   /* PROTO_PG only; owned by server.c  */
 } Session;
 
 typedef struct {

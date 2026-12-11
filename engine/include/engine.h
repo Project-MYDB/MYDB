@@ -166,6 +166,30 @@ int engine_login(EngineState *eng,
 /*  Network session lifecycle (mydb-server)                            */
 /* ------------------------------------------------------------------ */
 
+/* Longest password engine_login_password accepts.  crypto_hash_password
+ * silently cuts anything longer, so two long passwords that agree on their
+ * first 256 bytes would both match; a longer one is refused instead. */
+#define ENGINE_MAX_PASSWORD_LEN  256
+
+/* PostgreSQL-protocol login.  Opens a session like
+ * engine_login_response does and writes the new conn_id (>= 0) to
+ * *conn_id_out, which is -1 on any failure.  It does not touch the "active
+ * connection" an embedded caller relies on.
+ *
+ * engine_login_password: plaintext password, compared in constant time.
+ *   For an unknown user a hash is still computed, so the answer takes as
+ *   long as for a wrong password.  An empty password, or one longer than
+ *   ENGINE_MAX_PASSWORD_LEN, never matches.
+ *
+ * Returns:
+ *   MYDB_ERR_NOT_FOUND  unknown username
+ *   MYDB_ERR_PERM       wrong password, or is_active == 0
+ *   MYDB_ERR_FULL       connection pool full
+ *   MYDB_ERR            partition load failure, bad arguments
+ * (the caller reports NOT_FOUND and PERM identically). */
+int engine_login_password(EngineState *eng, const char *username,
+                          const char *password, int *conn_id_out);
+
 /* Look up a user's password salt for the challenge-response handshake.
  * Copies SALT_LEN bytes into salt_out.  MYDB_ERR_NOT_FOUND for an unknown
  * user (the auth handler answers with a fake salt to avoid leaking which
@@ -189,7 +213,9 @@ int engine_login_response(EngineState *eng, const char *username,
  * and free the slot.  Called by the server on QUIT or client disconnect. */
 int engine_logout(EngineState *eng, int conn_id);
 
-/* Switch the active schema. Caller must be logged in.
+/* Switch the active schema of the session `conn_id`, which must be logged
+ * in (MYDB_ERR_PERM if it is not).  Like every function below that takes a
+ * conn_id, it acts on that session and does not look at eng->active_conn.
  *
  * Owner path  (partition_open == 1):
  *   Look up schema_name in the user's own active_catalog.
@@ -203,21 +229,22 @@ int engine_logout(EngineState *eng, int conn_id);
  *
  *   2. Verify access and locate the schema file.
  *   3. Open <partition>/<schema>/__schema.mydb into eng->active_schema. */
-int engine_use_schema(EngineState *eng, const char *schema_name);
+int engine_use_schema(EngineState *eng, int conn_id, const char *schema_name);
 
 /* Deactivate the currently active schema without switching to another.
  * Flushes dirty pages, closes the schema file, and clears schema_active /
  * current_schema_name.  Partition state (logged_in, partition_open, etc.)
  * is preserved — the user remains logged in.
+ * Acts on session `conn_id` (MYDB_ERR_PERM if it is not logged in).
  * Returns MYDB_OK immediately if no schema is active. */
-int engine_deactivate_schema(EngineState *eng);
+int engine_deactivate_schema(EngineState *eng, int conn_id);
 
 
 /* ------------------------------------------------------------------ */
 /*  Authorization                                                      */
 /* ------------------------------------------------------------------ */
 
-/* Check whether the current session may perform the requested operation
+/* Check whether session `conn_id` may perform the requested operation
  * on the active schema.
  *
  *   write_required == 0  →  SELECT (read)
@@ -226,9 +253,9 @@ int engine_deactivate_schema(EngineState *eng);
  * Owner of the active partition always passes for both reads and writes.
  * A privilege-granted analyst passes for reads only.
  *
- * Returns MYDB_ERR_PERM if no schema is active, the user is not logged
- * in, or the privilege level is insufficient. */
-int engine_check_access(EngineState *eng, int write_required);
+ * Returns MYDB_ERR_PERM if conn_id is not a logged-in session, no schema is
+ * active, or the privilege level is insufficient. */
+int engine_check_access(EngineState *eng, int conn_id, int write_required);
 
 
 /* ------------------------------------------------------------------ */
@@ -242,8 +269,9 @@ int engine_check_access(EngineState *eng, int write_required);
 /* Look up a relation by name in the active schema. Requires that a
  * schema is currently active (USE has succeeded). Returns NULL if the
  * relation is not registered or no schema is active. The returned
- * pointer is valid until the next USE / engine_close. */
-const RelationDef *engine_find_relation(EngineState *eng,
+ * pointer is valid until the next USE / engine_close.  `conn_id` is the
+ * session whose active schema is searched. */
+const RelationDef *engine_find_relation(EngineState *eng, int conn_id,
                                         const char *relation_name);
 
 
@@ -263,7 +291,7 @@ const RelationDef *engine_find_relation(EngineState *eng,
  * Returns MYDB_ERR_DUPLICATE  if username or partition_name already taken.
  *         MYDB_ERR_FULL       if the partition directory limit is reached.
  *         MYDB_ERR_PERM       if caller is not root (user_id == 1).  */
-int engine_create_user(EngineState *eng,
+int engine_create_user(EngineState *eng, int conn_id,
                        const char  *username,
                        const char  *password,
                        const char  *partition_name,
@@ -275,14 +303,14 @@ int engine_create_user(EngineState *eng,
  *
  * Returns MYDB_ERR_PERM      if caller is not root.
  *         MYDB_ERR_NOT_FOUND if the username does not exist. */
-int engine_drop_user(EngineState *eng, const char *username);
+int engine_drop_user(EngineState *eng, int conn_id, const char *username);
 
 /* Change a user's password.  Root may change any user's password.
  * A non-root user may only change their own password (future — for
  * Phase 1 only root uses these commands).
  *
  * Returns MYDB_ERR_NOT_FOUND if the username does not exist. */
-int engine_alter_user_password(EngineState *eng,
+int engine_alter_user_password(EngineState *eng, int conn_id,
                                const char  *username,
                                const char  *new_password);
 
@@ -294,7 +322,7 @@ int engine_alter_user_password(EngineState *eng,
  * Returns MYDB_ERR_NOT_FOUND if the username does not exist.
  *         MYDB_ERR_FULL      if new quota < current used_bytes.
  *         MYDB_ERR           if quota is outside the allowed range. */
-int engine_alter_user_quota(EngineState *eng,
+int engine_alter_user_quota(EngineState *eng, int conn_id,
                             const char  *username,
                             uint64_t     new_quota_bytes);
 

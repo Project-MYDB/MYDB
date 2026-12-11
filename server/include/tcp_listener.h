@@ -30,6 +30,11 @@ typedef struct {
  * Returns 0 on success, -1 on error. */
 int  tcp_listener_init(TcpListener *l);
 
+/* The same, on an explicit IPv4 address and port; reads no environment.
+ * Port 0 lets the system choose, and l->port reports the choice.
+ * On failure returns -1 with l->fd == -1. */
+int  tcp_listener_init_ex(TcpListener *l, const char *addr, uint16_t port);
+
 /* Block until a client connects; returns the new client fd, or -1. */
 int  tcp_listener_accept(TcpListener *l);
 

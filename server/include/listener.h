@@ -25,6 +25,11 @@ typedef struct {
  * Returns 0 on success, -1 on error. */
 int  listener_init(Listener *l);
 
+/* The same, on an explicit socket path.  On failure returns -1 with
+ * l->fd == -1 and l->socket_path empty, so a later listener_close does
+ * not unlink a file this listener never created. */
+int  listener_init_path(Listener *l, const char *path);
+
 /* Block until a client connects; returns the new client fd, or -1. */
 int  listener_accept(Listener *l);
 

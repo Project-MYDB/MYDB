@@ -13,24 +13,35 @@ int listener_init(Listener *l)
 {
     if (!l) return -1;
     l->fd = -1;
+    l->socket_path[0] = '\0';
 
-    if (proto_socket_path(l->socket_path, sizeof(l->socket_path)) != 0)
+    char path[sizeof(l->socket_path)];
+    if (proto_socket_path(path, sizeof(path)) != 0)
         return -1;
+    return listener_init_path(l, path);
+}
+
+int listener_init_path(Listener *l, const char *path)
+{
+    if (!l) return -1;
+    l->fd = -1;
+    l->socket_path[0] = '\0';
 
     /* sun_path is a fixed 108-byte field — reject paths that won't fit. */
-    if (strlen(l->socket_path) >= sizeof(((struct sockaddr_un *)0)->sun_path))
+    if (!path || path[0] == '\0' ||
+        strlen(path) >= sizeof(((struct sockaddr_un *)0)->sun_path))
         return -1;
 
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) return -1;
 
     /* Drop any stale socket file left by a previous crash before binding. */
-    unlink(l->socket_path);
+    unlink(path);
 
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
-    strncpy(addr.sun_path, l->socket_path, sizeof(addr.sun_path) - 1);
+    strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
 
     if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
         close(fd);
@@ -38,7 +49,7 @@ int listener_init(Listener *l)
     }
     if (listen(fd, LISTENER_BACKLOG) != 0) {
         close(fd);
-        unlink(l->socket_path);
+        unlink(path);
         return -1;
     }
 
@@ -47,8 +58,9 @@ int listener_init(Listener *l)
      * socket needs write permission on the socket file, which the default
      * umask denies to non-owners. DB auth (challenge-response) still gates
      * access. Best-effort: a failed chmod leaves a same-user-only socket. */
-    (void)chmod(l->socket_path, 0666);
+    (void)chmod(path, 0666);
 
+    snprintf(l->socket_path, sizeof(l->socket_path), "%s", path);
     l->fd = fd;
     return 0;
 }

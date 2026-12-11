@@ -33,6 +33,12 @@ void crypto_hash_password(const char *password,
                           const uint8_t salt[SALT_LEN],
                           uint8_t out[SHA256_DIGEST_LEN]);
 
+/* Compare `n` bytes in time that does not depend on where they differ.
+ * Returns 0 if equal, non-zero if not.  Use it for every comparison of a
+ * secret (password hash, key, proof); memcmp stops at the first difference
+ * and so tells an attacker how many leading bytes were right. */
+int  mydb_timingsafe_bcmp(const void *a, const void *b, size_t n);
+
 /* Read `len` cryptographically-random bytes from /dev/urandom into `buf`.
  * Returns 0 on success, -1 (MYDB_ERR) on failure (unavailable / short read). */
 int  crypto_random_bytes(uint8_t *buf, size_t len);

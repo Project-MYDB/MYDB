@@ -36,9 +36,22 @@ static void resolve_tcp_config(char *addr_out, size_t addr_cap, uint16_t *port_o
 int tcp_listener_init(TcpListener *l)
 {
     if (!l) return -1;
-    l->fd = -1;
 
-    resolve_tcp_config(l->bind_addr, sizeof(l->bind_addr), &l->port);
+    char     addr[sizeof(l->bind_addr)];
+    uint16_t port;
+    resolve_tcp_config(addr, sizeof(addr), &port);
+    return tcp_listener_init_ex(l, addr, port);
+}
+
+int tcp_listener_init_ex(TcpListener *l, const char *bind_addr, uint16_t port)
+{
+    if (!l) return -1;
+    l->fd = -1;
+    if (!bind_addr) return -1;
+
+    int n = snprintf(l->bind_addr, sizeof(l->bind_addr), "%s", bind_addr);
+    if (n < 0 || (size_t)n >= sizeof(l->bind_addr)) return -1;
+    l->port = port;
 
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return -1;
@@ -64,6 +77,16 @@ int tcp_listener_init(TcpListener *l)
     if (listen(fd, TCP_LISTENER_BACKLOG) != 0) {
         close(fd);
         return -1;
+    }
+
+    /* With port 0 the system picked one; record which. */
+    if (port == 0) {
+        socklen_t len = sizeof(addr);
+        if (getsockname(fd, (struct sockaddr *)&addr, &len) != 0) {
+            close(fd);
+            return -1;
+        }
+        l->port = ntohs(addr.sin_port);
     }
 
     l->fd = fd;

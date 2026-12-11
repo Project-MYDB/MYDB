@@ -1155,7 +1155,7 @@ static int exec_join_select(ExecContext *ectx, const SelectStatement *s,
 {
     PartitionCtx *pc = ectx->partition;
 
-    int rc = engine_check_access(ectx->engine, 0);
+    int rc = engine_check_access(ectx->engine, ectx->conn_id, 0);
     if (rc != MYDB_OK) {
         format_error(rc, out, cap, s->from_list[0].table_name.c_str());
         return rc;
@@ -1526,7 +1526,7 @@ int exec_select(ExecContext *ectx, const SelectStatement *s,
     /* ------------------------------------------------------------------
      * Step 1: read access check + find the table.
      * ------------------------------------------------------------------ */
-    int rc = engine_check_access(ectx->engine, 0);
+    int rc = engine_check_access(ectx->engine, ectx->conn_id, 0);
     if (rc != MYDB_OK) {
         format_error(rc, out, cap, s->from_list[0].table_name.c_str());
         return rc;
