@@ -8,6 +8,7 @@
 #include <unistd.h>
 
 #include "bp_hash_lock.h"
+#include "buffer_pool.h"
 #include "mydb_hash_table.h"
 
 /*
@@ -21,8 +22,9 @@
  * shows up as a data race).
  */
 
-#define BITS  13                                  /* 8192 slots, as the pool */
-#define NB    ((1u << BITS) >> BP_HASH_BUCKET_SHIFT)   /* 512 buckets */
+#define BITS  BP_HASH_BITS                        /* the pool's page hash size */
+#define SLOTS (1u << BITS)
+#define NB    (SLOTS >> BP_HASH_BUCKET_SHIFT)          /* number of buckets */
 
 static int tests_run    = 0;
 static int tests_passed = 0;
@@ -54,7 +56,7 @@ static int held_count(BPHashLock *l)
 }
 
 /* The next page number (table id 1) at or after *from whose home slot is
- * `slot`. Brute force over Fibonacci hashing: about 8192 tries a key. */
+ * `slot`. Brute force over Fibonacci hashing: about SLOTS tries a key. */
 static uint32_t number_with_home(const MydbHashTable *h, uint32_t slot, uint32_t *from)
 {
     for (uint32_t n = *from; ; n++)
@@ -198,7 +200,7 @@ static void test_walk_crosses_bucket(void)
     mydb_hash_table_destroy(&h);
 }
 
-/* A run from slot 8190 that wraps to slot 0 and on; then one whose low
+/* A run from slot SLOTS - 2 that wraps to slot 0 and on; then one whose low
  * part covers more than bucket 0. */
 static void test_walk_wraps(void)
 {
@@ -208,27 +210,27 @@ static void test_walk_wraps(void)
     BPHashLock *l = new_locks();
     uint32_t from = 1;
     uint32_t k[5];
-    for (int i = 0; i < 5; i++) k[i] = number_with_home(&h, 8190, &from);
-    for (int i = 0; i < 4; i++) mydb_hash_table_add_frame(&h, 1, k[i], i);  /* 8190, 8191, 0, 1 */
+    for (int i = 0; i < 5; i++) k[i] = number_with_home(&h, SLOTS - 2, &from);
+    for (int i = 0; i < 4; i++) mydb_hash_table_add_frame(&h, 1, k[i], i);  /* last two slots, 0, 1 */
 
     BPHashWalk w;
     bp_hash_walk_lock(&h, l, 1, k[4], true, &w);
     CHECK(w.low_hi == 0 && w.lo == NB - 1 && w.hi == NB - 1,
-          "wrapped walk holds bucket 0 and bucket 511");
+          "wrapped walk holds bucket 0 and the last bucket");
     CHECK(held_count(l) == 2 && atomic_load(&l[0].word) == BP_HASH_LOCK_WRITER &&
           atomic_load(&l[NB - 1].word) == BP_HASH_LOCK_WRITER, "both in X, nothing else");
     mydb_hash_table_add_frame(&h, 1, k[4], 4);   /* slot 2 */
     bp_hash_walk_unlock(l, &w);
     CHECK(held_count(l) == 0, "unlock frees both");
 
-    /* fill slots 3 .. 20 with keys at home 3: the run from 8190 now goes
+    /* fill slots 3 .. 20 with keys at home 3: the run from SLOTS - 2 now goes
      * through bucket 1 (slots 16 .. 31) */
     uint32_t from2 = 1;
     for (int i = 0; i < 18; i++)
         mydb_hash_table_add_frame(&h, 1, number_with_home(&h, 3, &from2), 100 + i);
     bp_hash_walk_lock(&h, l, 1, k[0], false, &w);
     CHECK(w.low_hi == 1 && w.lo == NB - 1 && w.hi == NB - 1,
-          "a longer wrapped run holds buckets 0, 1 and 511");
+          "a longer wrapped run holds buckets 0, 1 and the last");
     CHECK(held_count(l) == 3 && atomic_load(&l[1].word) == 1, "all three in S");
     int ok = 1;
     for (int i = 0; i < 5; i++) ok = ok && mydb_hash_table_find_frame(&h, 1, k[i]) == i;
@@ -284,7 +286,7 @@ static void test_find_stops_at_key(void)
     mydb_hash_table_destroy(&h);
 }
 
-/* Run from slot 8190: keys in 8190, 8191, 0, 1, then an empty slot 2. */
+/* Run from slot SLOTS - 2: keys in the last two slots, 0, 1, then an empty slot 2. */
 static void test_find_wraps(void)
 {
     printf("\n[test_find_wraps]\n");
@@ -293,20 +295,20 @@ static void test_find_wraps(void)
     BPHashLock *l = new_locks();
     uint32_t from = 1;
     uint32_t k[5];
-    for (int i = 0; i < 5; i++) k[i] = number_with_home(&h, 8190, &from);
+    for (int i = 0; i < 5; i++) k[i] = number_with_home(&h, SLOTS - 2, &from);
     for (int i = 0; i < 4; i++) mydb_hash_table_add_frame(&h, 1, k[i], 20 + i);
 
     BPHashWalk w;
     int f = bp_hash_find_frame(&h, l, 1, k[1], &w);
     CHECK(f == 21 && w.lo == NB - 1 && w.hi == NB - 1 && w.low_hi == -1 && held_count(l) == 1,
-          "key in slot 8191: found before the end, no wrap, bucket 511 only");
+          "key in the last slot: found before the end, no wrap, last bucket only");
     bp_hash_walk_unlock(l, &w);
 
     f = bp_hash_find_frame(&h, l, 1, k[3], &w);
     CHECK(f == 23, "key in slot 1, past the wrap: its frame");
     CHECK(w.low_hi == 0 && w.lo == NB - 1 && w.hi == NB - 1 && held_count(l) == 2 &&
           atomic_load(&l[0].word) == 1 && atomic_load(&l[NB - 1].word) == 1,
-          "holds buckets 0 and 511 in S");
+          "holds bucket 0 and the last bucket in S");
     bp_hash_walk_unlock(l, &w);
     CHECK(held_count(l) == 0, "unlock frees both");
 
@@ -322,7 +324,7 @@ static void test_find_wraps(void)
 
     f = bp_hash_find_frame(&h, l, 1, k[4], &w);
     CHECK(f == MYDB_HASH_TABLE_NONE && w.low_hi == 1 && held_count(l) == 3,
-          "a wrapped miss walks to the empty slot: buckets 0, 1 and 511");
+          "a wrapped miss walks to the empty slot: buckets 0, 1 and the last");
     bp_hash_walk_unlock(l, &w);
     CHECK(held_count(l) == 0, "unlock frees all three");
 
@@ -434,10 +436,10 @@ static void test_threads(void)
     sh.locks = new_locks();
     atomic_init(&sh.wrong, 0);
 
-    /* homes 8186 .. 8191 and 0 .. 5, spread over the threads */
+    /* homes in the last 6 slots and 0 .. 5, spread over the threads */
     uint32_t from = 1;
     for (int i = 0; i < T_KEYS; i++) {
-        uint32_t home = (8186 + (uint32_t)(i % 12)) & ((1u << BITS) - 1);
+        uint32_t home = (SLOTS - 6 + (uint32_t)(i % 12)) & (SLOTS - 1);
         sh.keys[i] = number_with_home(&sh.h, home, &from);
     }
 

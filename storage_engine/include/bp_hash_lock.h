@@ -110,7 +110,7 @@ static inline void bp_hash_unlock_x(BPHashLock *l)
  * empty slot, then from the home bucket (or the one after low_hi, if that
  * is higher) up to the last bucket. It then checks that the run from home
  * is still all covered, and if a change in between made it longer, it
- * goes round again. Wraps happen 0 or 1 times per 8192 lookups.
+ * goes round again. Wraps are rare: about once per table size of lookups.
  *
  * A lookup does not need the whole run. bp_hash_find_frame walks the
  * same way but stops at the key when it comes before the first empty

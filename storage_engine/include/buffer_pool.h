@@ -64,9 +64,12 @@ typedef struct BPHashLock BPHashLock;
  * Page hash size: 2^BP_HASH_BITS slots, twice the buffer pool or more.
  * The pool holds at most BUFFER_POOL_SIZE pages, so at least half the
  * slots are always empty, even with a full pool (see mydb_hash_table.h).
- * 8192 slots x 16 B = 128 KB.
+ * Four times the pool (25% full): 16384 slots x 16 B = 256 KB, with 1024
+ * bucket locks (bp_hash_lock.h). Against twice the pool (8192 slots, 512
+ * locks) it gave +12.8% median throughput on uniform keys (layout study C2,
+ * Studies/BufferPool/reports/hash_layout_C0_vs_C1_vs_C2_vs_C3.pdf).
  */
-#define BP_HASH_BITS 13
+#define BP_HASH_BITS 14
 static_assert((1 << BP_HASH_BITS) >= 2 * BUFFER_POOL_SIZE,
               "page hash must have at least twice as many slots as frames");
 
@@ -100,7 +103,7 @@ typedef struct {
      */
     MydbHashTable page_hash;
     /*
-     * The page hash's bucket locks, one per 16 slots: 512 for 8192 slots.
+     * The page hash's bucket locks, one per 16 slots: 1024 for 16384 slots.
      * Every find, add and remove of page_hash runs under them
      * (bp_hash_walk_lock). Allocated by bp_init, freed by bp_destroy.
      */
