@@ -16,7 +16,6 @@
 
 #define SHA256_DIGEST_LEN  32   /* matches USER_PASSWORD_HASH_LEN */
 #define SALT_LEN           16   /* matches USER_PASSWORD_SALT_LEN */
-#define MYDB_NONCE_LEN     32   /* server auth challenge nonce */
 
 /* Compute SHA-256 over `len` bytes at `msg` and write the 32-byte
  * digest to `out`. Implementation follows FIPS-180-4 verbatim. */
@@ -32,6 +31,12 @@ void sha256(const void *msg, size_t len, uint8_t out[SHA256_DIGEST_LEN]);
 void crypto_hash_password(const char *password,
                           const uint8_t salt[SALT_LEN],
                           uint8_t out[SHA256_DIGEST_LEN]);
+
+/* Compare `n` bytes in time that does not depend on where they differ.
+ * Returns 0 if equal, non-zero if not.  Use it for every comparison of a
+ * secret (password hash, key, proof); memcmp stops at the first difference
+ * and so tells an attacker how many leading bytes were right. */
+int  mydb_timingsafe_bcmp(const void *a, const void *b, size_t n);
 
 /* Read `len` cryptographically-random bytes from /dev/urandom into `buf`.
  * Returns 0 on success, -1 (MYDB_ERR) on failure (unavailable / short read). */

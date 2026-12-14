@@ -139,6 +139,16 @@ void crypto_hash_password(const char *password,
     sha256(buf, SALT_LEN + pw_len, out);
 }
 
+int mydb_timingsafe_bcmp(const void *a, const void *b, size_t n)
+{
+    const volatile uint8_t *pa = a;
+    const volatile uint8_t *pb = b;
+    uint8_t diff = 0;
+    for (size_t i = 0; i < n; i++)
+        diff |= (uint8_t)(pa[i] ^ pb[i]);
+    return diff != 0;
+}
+
 int crypto_random_bytes(uint8_t *buf, size_t len)
 {
     if (!buf) return MYDB_ERR;

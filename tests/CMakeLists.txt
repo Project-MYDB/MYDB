@@ -91,7 +91,7 @@ add_test(NAME test_system_schema COMMAND test_system_schema)
 # the new pm_* / ExecContext / pctx_* API (see project-progress memory).
 # test_storage in particular must be re-conceived — the old stateful storage
 # API it exercised no longer exists.
-set(ENGINE_TEST_MODULES database_file crypto)
+set(ENGINE_TEST_MODULES database_file crypto engine_login)
 foreach(mod ${ENGINE_TEST_MODULES})
     add_executable(test_${mod} engine/test_${mod}.c)
     target_link_libraries(test_${mod} PRIVATE engine)
@@ -136,3 +136,37 @@ add_test(NAME test_insert COMMAND test_insert)
 add_executable(test_quota execution_engine/test_quota.cpp)
 target_link_libraries(test_quota PRIVATE engine)
 add_test(NAME test_quota COMMAND test_quota)
+
+# pgwire: the PostgreSQL message builder.
+add_executable(test_pg_buf pgwire/test_pg_buf.c)
+target_link_libraries(test_pg_buf PRIVATE mydb_pgwire)
+add_test(NAME test_pg_buf COMMAND test_pg_buf)
+
+# server: the Unix and TCP listeners.
+add_executable(test_listener server/test_listener.c)
+target_link_libraries(test_listener PRIVATE mydb_server)
+add_test(NAME test_listener COMMAND test_listener)
+
+# server: the event loop's PostgreSQL listeners and routing.
+add_executable(test_server server/test_server.c)
+target_link_libraries(test_server PRIVATE mydb_server)
+add_test(NAME test_server COMMAND test_server)
+set_tests_properties(test_server PROPERTIES TIMEOUT 30)
+
+# pgwire: the first packets of a connection (SSL/GSS/Cancel/Startup).
+add_executable(test_pg_startup pgwire/test_pg_startup.c)
+target_link_libraries(test_pg_startup PRIVATE mydb_pgwire)
+add_test(NAME test_pg_startup COMMAND test_pg_startup)
+set_tests_properties(test_pg_startup PROPERTIES TIMEOUT 30)
+
+# pgwire: logging in over a socketpair against a real engine.
+add_executable(test_pg_auth pgwire/test_pg_auth.c)
+target_link_libraries(test_pg_auth PRIVATE mydb_pgwire)
+add_test(NAME test_pg_auth COMMAND test_pg_auth)
+set_tests_properties(test_pg_auth PROPERTIES TIMEOUT 60)
+
+# pgwire: the Simple Query flow (text bridge) against a real engine.
+add_executable(test_pg_query pgwire/test_pg_query.c)
+target_link_libraries(test_pg_query PRIVATE mydb_pgwire)
+add_test(NAME test_pg_query COMMAND test_pg_query)
+set_tests_properties(test_pg_query PROPERTIES TIMEOUT 60)

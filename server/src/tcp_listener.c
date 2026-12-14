@@ -12,9 +12,8 @@
 /* Resolve bind address/port, highest priority first:
  *   1. $MYDB_TCP_BIND_ADDR / $MYDB_TCP_PORT — explicit override.
  *   2. Defaults: 0.0.0.0 : 4442.
- * Mirrors proto_socket_path's env-then-default shape, but stays local to
- * this file since it's TCP-only — mydb_proto (shared with the client) has
- * no AF_INET code. */
+ * An invalid port is ignored.  The Unix listener's socket is named after
+ * the port (.s.PGSQL.<port>), so it follows this too. */
 static void resolve_tcp_config(char *addr_out, size_t addr_cap, uint16_t *port_out)
 {
     const char *addr_env = getenv("MYDB_TCP_BIND_ADDR");
@@ -37,7 +36,6 @@ int tcp_listener_init(TcpListener *l)
 {
     if (!l) return -1;
     l->fd = -1;
-
     resolve_tcp_config(l->bind_addr, sizeof(l->bind_addr), &l->port);
 
     int fd = socket(AF_INET, SOCK_STREAM, 0);

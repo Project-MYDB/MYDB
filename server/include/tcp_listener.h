@@ -10,11 +10,11 @@ extern "C" {
 /*
  * tcp_listener.h — TCP socket listener (server Layer 1, TCP variant).
  *
- * Runs alongside the Unix domain listener (listener.h), not instead of it —
- * mydbd always accepts both. Bind address/port are resolved from
- * MYDB_TCP_BIND_ADDR / MYDB_TCP_PORT (defaults 0.0.0.0:4442). Session,
- * auth, and protocol code are transport-agnostic (they only see a raw fd),
- * so this listener only needs to produce accepted client fds.
+ * Runs alongside the Unix domain listener (listener.h).  Bind address and
+ * port come from MYDB_TCP_BIND_ADDR / MYDB_TCP_PORT (defaults
+ * 0.0.0.0:4442).  4442, not PostgreSQL's 5432, so that MyDB and a
+ * PostgreSQL server can run on the same machine.  Clients connect with
+ * the PostgreSQL wire protocol, e.g. `psql -h 127.0.0.1 -p 4442`.
  */
 
 #define TCP_LISTENER_BACKLOG   8
@@ -27,7 +27,7 @@ typedef struct {
 } TcpListener;
 
 /* Resolve bind addr/port from env, then socket() + bind() + listen().
- * Returns 0 on success, -1 on error. */
+ * Returns 0 on success, -1 on error with l->fd == -1. */
 int  tcp_listener_init(TcpListener *l);
 
 /* Block until a client connects; returns the new client fd, or -1. */

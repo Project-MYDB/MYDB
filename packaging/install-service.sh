@@ -7,7 +7,7 @@
 # *production* deployment that packaging/mydbd.service was written for:
 #
 #   - create a dedicated 'mydb' system user + group
-#   - copy both binaries to /usr/local/bin   (where ExecStart points)
+#   - copy the mydbd binary to /usr/local/bin   (where ExecStart points)
 #   - install the unit to /etc/systemd/system
 #   - create /var/lib/mydb (MYDB_HOME) owned by the mydb user
 #   - bootstrap the engine AS the mydb user  (interactive root password)
@@ -83,13 +83,13 @@ fi
 
 # --- 1. Build (no root) ------------------------------------------------------
 # Build first so the binaries we copy are current. This mirrors build.sh's
-# configure/build steps and produces build/bin/{mydbd,mydb}.
+# configure/build steps and produces build/bin/mydbd.
 echo "==> configuring"
 cmake -S . -B build
 echo "==> building"
 cmake --build build
 
-for b in mydbd mydb; do
+for b in mydbd; do
     if [[ ! -x "build/bin/$b" ]]; then
         echo "install-service.sh: build/bin/$b missing after build — aborting." >&2
         exit 1
@@ -121,7 +121,6 @@ $SUDO install -d -o "$SERVICE_USER" -g "$SERVICE_GROUP" -m 0750 "$DATA_DIR"
 # developer's home directory. Re-running this script refreshes them.
 echo "==> installing binaries to $BIN_DIR"
 $SUDO install -m 0755 "build/bin/mydbd" "$BIN_DIR/mydbd"
-$SUDO install -m 0755 "build/bin/mydb"  "$BIN_DIR/mydb"
 
 # --- 5. systemd unit ---------------------------------------------------------
 echo "==> installing unit to $UNIT_DEST"
@@ -156,7 +155,6 @@ echo
 echo "Done."
 echo "  Service status :  systemctl status mydbd"
 echo "  Logs           :  journalctl -u mydbd -e"
-# The service publishes its socket at /run/mydb/mydb.sock (the client's default
-# when MYDB_HOME is unset), so a bare connect just works. If you have MYDB_HOME
-# exported from dev work, unset it first or it redirects the client's socket.
-echo "  Connect client :  mydb connect -u $INIT_USER"
+# The service publishes its socket at /run/mydb/.s.PGSQL.4442. Clients speak
+# the PostgreSQL wire protocol, so psql connects with -h /run/mydb.
+echo "  Connect client :  psql -h /run/mydb -p 4442 -U $INIT_USER -d postgres"

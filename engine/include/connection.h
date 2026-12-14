@@ -17,8 +17,8 @@ extern "C" {
  *
  * Multi-session: the network server (mydb-server) accepts up to
  * MAX_CONNECTIONS clients, each occupying one slot.  Execution is still
- * single-threaded — the server's poll() loop runs one statement at a time
- * (SESSION_BUSY) — so no mutex is needed yet; that arrives with concurrency.
+ * single-threaded — the server's poll() loop runs one statement at a time,
+ * start to finish — so no mutex is needed yet; that arrives with concurrency.
  *
  * PartitionCtx does NOT track connections: it is connection-agnostic and
  * shared by every connection on the same partition.  The engine owns

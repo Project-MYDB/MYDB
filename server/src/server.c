@@ -1,8 +1,7 @@
 #include "server.h"
-#include "protocol.h"
-#include "auth.h"
-#include "dispatch.h"
 #include "engine.h"      /* engine_logout */
+#include "pg_config.h"
+#include "pg_conn.h"
 
 #include <poll.h>
 #include <signal.h>
@@ -14,6 +13,8 @@
 /* The poll() loop is single-threaded, so a file-static pointer is enough for
  * the signal handler to ask the loop to stop. */
 static Server *g_server = NULL;
+
+#define NLISTENERS  2
 
 static void signal_handler(int sig)
 {
@@ -28,55 +29,68 @@ int server_init(Server *srv, struct EngineState *eng)
     srv->eng     = eng;
     srv->running = 0;
     session_mgr_init(&srv->sessions);
-    if (listener_init(&srv->listener) != 0) return -1;
+    pg_config_load(&srv->pg_cfg);
+    /* 0 is a real fd: closing an unopened listener must not close stdin. */
+    srv->listener.fd     = -1;
+    srv->tcp_listener.fd = -1;
+
     if (tcp_listener_init(&srv->tcp_listener) != 0) {
-        listener_close(&srv->listener);
+        fprintf(stderr, "mydb-server: cannot listen on TCP %s:%u\n",
+                srv->tcp_listener.bind_addr, srv->tcp_listener.port);
         return -1;
     }
+    /* The socket is named after the TCP port, as PostgreSQL's is. */
+    if (listener_init(&srv->listener, srv->tcp_listener.port) != 0) {
+        char path[sizeof(srv->listener.socket_path)];
+        if (listener_socket_path(path, sizeof(path),
+                                 srv->tcp_listener.port) != 0)
+            snprintf(path, sizeof(path), "(path too long)");
+        fprintf(stderr, "mydb-server: cannot listen on %s "
+                        "(in use, or the directory is missing)\n", path);
+        tcp_listener_close(&srv->tcp_listener);
+        return -1;
+    }
+
+    if (srv->pg_cfg.auth_host == PG_AUTH_PASSWORD &&
+        strncmp(srv->tcp_listener.bind_addr, "127.", 4) != 0)
+        /* No TLS: the password crosses the network readable. */
+        fprintf(stderr, "mydb-server: WARNING: cleartext passwords "
+                        "accepted on TCP %s; bind to 127.0.0.1 or set "
+                        "MYDB_PG_AUTH_HOST=reject\n",
+                srv->tcp_listener.bind_addr);
     return 0;
 }
 
 /* Detach a session from the engine and free its slot. */
 static void drop_session(Server *srv, Session *s)
 {
-    if (s->conn_id >= 0) {
-        engine_logout(srv->eng, s->conn_id);
-        s->conn_id = -1;
+    if (s->pg.conn_id >= 0) {
+        engine_logout(srv->eng, s->pg.conn_id);
+        s->pg.conn_id = -1;
     }
     session_destroy(&srv->sessions, s);
+}
+
+/* Take a freshly accepted fd into a session. */
+static void accept_client(Server *srv, int cfd, int is_local)
+{
+    if (cfd < 0) return;
+    Session *s = session_create(&srv->sessions, cfd, &srv->pg_cfg, is_local);
+    if (!s) {
+        close(cfd);             /* session table full */
+        return;
+    }
+    /* The PostgreSQL client speaks first: send nothing. */
+    pg_conn_set_timeouts(cfd);
 }
 
 /* Read and act on one ready session.  Drops the session on any failure. */
 static void service_session(Server *srv, Session *s)
 {
-    PacketHeader hdr;
-    uint8_t payload[PROTO_MAX_PAYLOAD];
-
-    if (session_recv(s, &hdr, payload, sizeof(payload)) != 0) {
-        /* Dead socket, EOF, or bad sequence number → client gone / hostile. */
+    /* On failure s->pg.conn_id is still the engine session, if the login
+     * got that far, and drop_session logs it out. */
+    if (pg_conn_service(&s->pg, s->client_fd, srv->eng) != 0)
         drop_session(srv, s);
-        return;
-    }
-
-    int rc = 0;
-    switch (hdr.type) {
-        case PKT_AUTH_INIT:
-            rc = auth_handle_init(s, srv->eng, payload, hdr.length);
-            break;
-        case PKT_AUTH_RESPONSE:
-            rc = auth_handle_response(s, srv->eng, payload, hdr.length);
-            break;
-        case PKT_QUERY:
-            rc = dispatch_query(s, srv->eng, payload, hdr.length);
-            break;
-        case PKT_QUIT:
-            rc = -1;                 /* graceful close */
-            break;
-        default:
-            rc = -1;                 /* unexpected packet type */
-            break;
-    }
-    if (rc != 0) drop_session(srv, s);
 }
 
 int server_run(Server *srv)
@@ -95,28 +109,26 @@ int server_run(Server *srv)
     fflush(stdout);
 
     while (srv->running) {
-        struct pollfd fds[2 + MAX_SESSIONS];
-        Session      *owner[2 + MAX_SESSIONS];
+        struct pollfd fds[NLISTENERS + MAX_SESSIONS];
+        Session      *owner[NLISTENERS + MAX_SESSIONS];
         nfds_t        nfds = 0;
 
-        /* fds[0] is the Unix listener, fds[1] the TCP listener — both
-         * always active. */
-        fds[nfds].fd      = srv->listener.fd;
-        fds[nfds].events  = POLLIN;
-        fds[nfds].revents = 0;
-        owner[nfds]       = NULL;
-        nfds++;
+        /* The first NLISTENERS entries, in this order. */
+        const int listen_fds[NLISTENERS] = {
+            srv->listener.fd, srv->tcp_listener.fd
+        };
+        for (int i = 0; i < NLISTENERS; i++) {
+            fds[nfds].fd      = listen_fds[i];
+            fds[nfds].events  = POLLIN;
+            fds[nfds].revents = 0;
+            owner[nfds]       = NULL;
+            nfds++;
+        }
 
-        fds[nfds].fd      = srv->tcp_listener.fd;
-        fds[nfds].events  = POLLIN;
-        fds[nfds].revents = 0;
-        owner[nfds]       = NULL;
-        nfds++;
-
-        /* One entry per active session not currently executing. */
+        /* One entry per active session. */
         for (int i = 0; i < MAX_SESSIONS; i++) {
             Session *s = &srv->sessions.slots[i];
-            if (s->active && s->state != SESSION_BUSY && s->client_fd >= 0) {
+            if (s->active && s->client_fd >= 0) {
                 fds[nfds].fd      = s->client_fd;
                 fds[nfds].events  = POLLIN;
                 fds[nfds].revents = 0;
@@ -130,38 +142,33 @@ int server_run(Server *srv)
             if (errno == EINTR) continue;   /* interrupted by a signal */
             break;
         }
+
+        /* Close clients that have taken too long to log in.  poll() times
+         * out every 5 s, so this runs at least that often. */
+        for (int i = 0; i < MAX_SESSIONS; i++) {
+            Session *s = &srv->sessions.slots[i];
+            if (s->active && pg_conn_check_timeout(&s->pg, s->client_fd) != 0)
+                drop_session(srv, s);
+        }
+
         if (n == 0) continue;               /* timeout — re-check running */
 
-        /* New connection on either listener. */
-        if (fds[0].revents & POLLIN) {
-            int cfd = listener_accept(&srv->listener);
-            if (cfd >= 0) {
-                Session *s = session_create(&srv->sessions, cfd);
-                if (!s) {
-                    close(cfd);             /* session table full */
-                } else if (auth_send_handshake(s) != 0) {
-                    drop_session(srv, s);
-                }
-            }
-        }
-        if (fds[1].revents & POLLIN) {
-            int cfd = tcp_listener_accept(&srv->tcp_listener);
-            if (cfd >= 0) {
-                Session *s = session_create(&srv->sessions, cfd);
-                if (!s) {
-                    close(cfd);             /* session table full */
-                } else if (auth_send_handshake(s) != 0) {
-                    drop_session(srv, s);
-                }
-            }
+        /* Existing sessions with data (or hangup) waiting.  A session the
+         * timeout check just dropped is no longer active.  This comes
+         * before accepting, so a freed slot is not reused by a new client
+         * while its old fds[] entry is still being read. */
+        for (nfds_t k = NLISTENERS; k < nfds; k++) {
+            Session *s = owner[k];
+            if (!s || !s->active) continue;
+            if (fds[k].revents & (POLLIN | POLLHUP | POLLERR))
+                service_session(srv, s);
         }
 
-        /* Existing sessions with data (or hangup) waiting. */
-        for (nfds_t k = 2; k < nfds; k++) {
-            if (!owner[k]) continue;
-            if (fds[k].revents & (POLLIN | POLLHUP | POLLERR))
-                service_session(srv, owner[k]);
-        }
+        /* New connections. */
+        if (fds[0].revents & POLLIN)
+            accept_client(srv, listener_accept(&srv->listener), 1);
+        if (fds[1].revents & POLLIN)
+            accept_client(srv, tcp_listener_accept(&srv->tcp_listener), 0);
     }
 
     printf("mydb-server: shutting down\n");

@@ -5,7 +5,8 @@ storage architecture. It implements a full SQL pipeline — lexer, parser,
 cost-based query planner, and execution engine — backed by a B+ Tree clustered
 index with a 64-frame LRU buffer pool. Multi-user sessions are supported through
 isolated per-user partition contexts, and the engine runs as a background daemon
-(`mydbd`) that clients reach over a Unix domain socket.
+(`mydbd`) that clients reach with the PostgreSQL wire protocol, so `psql` and
+PostgreSQL drivers can connect.
 
 **Storage engine in C11. Parser and execution engine in C++17. Built for Linux.**
 
@@ -70,10 +71,10 @@ lookup, range scan, full scan) driven by per-table statistics from `ANALYZE TABL
 join algorithm selection per step: sort-merge, index nested-loop, or hash join
 
 **Multi-user** — quota-limited per-user partition directories; salted SHA-256
-passwords; challenge-response auth over the wire; read-only privilege grants
+passwords; read-only privilege grants
 
-**Client/server** — daemon (`mydbd`) + thin client (`mydb`) over a Unix domain
-socket; no engine code in the client binary
+**Client/server** — daemon (`mydbd`) speaking the PostgreSQL wire protocol
+(v3, simple query) on a Unix socket and TCP; connect with `psql`
 
 ---
 
@@ -84,10 +85,10 @@ any bytes hit the disk. The diagram below shows the full flow; the sections that
 follow describe each module in isolation.
 
 ```
-  mydb  (client REPL — no engine code)
-    │  Unix domain socket
+  psql / any PostgreSQL client
+    │  PostgreSQL wire protocol (Unix socket or TCP 4442)
     ▼
-  mydbd (daemon: listener · session · auth · dispatch · poll loop)
+  mydbd (daemon: listeners · sessions · pgwire · poll loop)
     │
     │  engine_execute_sql(conn_id, sql)
     │    1. parser_parse()          → AST
@@ -290,7 +291,7 @@ Its main entry point, `engine_execute_sql(eng, conn_id, sql, out, cap)`:
 4. Calls `exec_engine_execute(&ectx, ast)`.
 5. Frees the AST and writes the result string into the caller's buffer.
 
-The engine also exposes challenge-response login (`engine_login_response`),
+The engine also exposes password login for the server (`engine_login_password`),
 logout with automatic rollback (`engine_logout`), and the bootstrap path
 (`mydbd init -u <user>`) that creates the root partition on first run.
 
@@ -302,17 +303,14 @@ be fast and these files are small and fixed in structure.
 
 ### Server & Client
 
-`mydbd` is the daemon. It runs a `poll()`-based event loop that accepts incoming
-Unix socket connections, runs the challenge-response handshake, and then handles
-SQL queries from all connected clients in a single thread. While a query is
-executing, the session's file descriptor is removed from the `poll` watchlist
-(`SESSION_BUSY`) so no other events interfere. Disconnection triggers
-`engine_logout`, which rolls back any open transaction automatically.
+`mydbd` is the daemon. It runs a `poll()`-based event loop that accepts
+connections on a Unix socket and on TCP, logs clients in, and then handles
+SQL queries from all connected clients in a single thread. Disconnection
+triggers `engine_logout`, which rolls back any open transaction automatically.
 
-`mydb` is the client. It contains no engine or storage code — just a socket
-connection and a `readline`-based REPL. It sends `PKT_QUERY` packets and prints
-the `PKT_RESPONSE` payload verbatim. The client binary is deliberately thin:
-all query processing, formatting, and error handling happen inside the daemon.
+There is no MyDB client binary. Clients speak the PostgreSQL wire protocol,
+so `psql` (or any PostgreSQL driver) is the client. Results are sent as real
+columns and rows (RowDescription / DataRow), formatted by the client.
 
 ---
 
@@ -342,49 +340,29 @@ creates the directory structure on first run.
 
 ## Protocol
 
-`mydbd` and `mydb` communicate over a Unix domain socket. The protocol
-implementation lives in `server/src/protocol.c` and is the only source file
-compiled into both binaries.
+`mydbd` speaks the PostgreSQL wire protocol, version 3.0, implemented in
+`server/pg/` (the `mydb_pgwire` library). Parts of it are ported from
+PostgreSQL; see `THIRD_PARTY_NOTICES.md`.
 
-**Wire format:** a fixed 9-byte header followed by a variable-length payload.
+- **Supported:** startup (SSLRequest and GSSENCRequest are answered `N`),
+  cleartext password login, the simple query protocol (`Q`), `Terminate`.
+- **Not yet:** TLS, SCRAM-SHA-256, the extended query protocol (`Parse`,
+  `Bind`, ...: answered with error `0A000`, then ignored until `Sync`),
+  cancel requests.
+- **Database name = MyDB schema.** `psql -d shop` runs `USE shop` after
+  login; `postgres` or the user's own name means no schema yet.
 
-```
-┌──────────────────┬────────┬─────────────┐
-│  length (4 B)    │type(1B)│ seq_no (4B) │  ← all fields in network byte order
-└──────────────────┴────────┴─────────────┘
-│  payload (length bytes)                  │
-└──────────────────────────────────────────┘
-```
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `MYDB_TCP_BIND_ADDR` | `0.0.0.0` | TCP bind address |
+| `MYDB_TCP_PORT` | `4442` | TCP port, also names the socket |
+| `MYDB_SOCKET_DIR` | `$MYDB_HOME`, else `/run/mydb` | directory of `.s.PGSQL.<port>` |
+| `MYDB_PG_AUTH_LOCAL` | `password` | login method on the socket: `password`, `scram`, `reject` |
+| `MYDB_PG_AUTH_HOST` | `password` | login method over TCP |
 
-Per-direction sequence numbers are enforced — a mismatch closes the connection
-immediately. All output (SELECT rows, DML status, error messages) is formatted
-by the engine inside the daemon and sent as a single `PKT_RESPONSE`; the client
-prints it verbatim.
-
-**Packet types:**
-
-| Packet | Direction | Purpose |
-|--------|-----------|---------|
-| `PKT_HANDSHAKE` | server → client | protocol version |
-| `PKT_AUTH_CHALLENGE` | server → client | 16-byte salt + 32-byte nonce |
-| `PKT_AUTH_RESPONSE` | client → server | `SHA-256(nonce ‖ SHA-256(salt ‖ password))` |
-| `PKT_AUTH_OK` | server → client | login accepted |
-| `PKT_AUTH_FAIL` | server → client | login rejected |
-| `PKT_QUERY` | client → server | SQL statement text |
-| `PKT_RESPONSE` | server → client | formatted query output |
-| `PKT_QUIT` | client → server | clean disconnect |
-
-**Authentication detail:** the server sends a fresh 32-byte nonce with every
-handshake. The client hashes `SHA-256(salt ‖ password)` locally, then wraps it:
-`SHA-256(nonce ‖ inner_hash)`. Unknown usernames receive a randomly generated
-fake salt so an attacker cannot determine whether an account exists. The nonce
-is zeroed immediately after the comparison regardless of the outcome. All hash
-logic lives inside the engine — `auth.c` performs no cryptography itself.
-
-**Socket path resolution (priority order):**
-1. `$MYDB_SOCKET` — explicit override
-2. `$MYDB_HOME/mydb.sock` — development / foreground daemon
-3. `/run/mydb/mydb.sock` — production systemd service
+The port is 4442 rather than PostgreSQL's 5432 so that both servers can run
+on one machine. Passwords travel in clear text until TLS is added: bind to
+`127.0.0.1` or set `MYDB_PG_AUTH_HOST=reject` to keep them off the network.
 
 ---
 
@@ -544,7 +522,7 @@ Minimum quota: 100 MB. Maximum quota: 5 GB.
 ./build.sh
 ```
 
-Configures and builds with CMake, symlinks `mydbd` and `mydb` into
+Configures and builds with CMake, symlinks `mydbd` into
 `~/.local/bin`, and on the very first run bootstraps the engine interactively
 (`mydbd init`), prompting for a root password.
 
@@ -563,7 +541,7 @@ mydbd
 Open a session in another:
 
 ```bash
-mydb connect -u root
+psql -h ~/.mydb -p 4442 -U root -d postgres
 ```
 
 ### Run as a systemd service
@@ -575,15 +553,17 @@ journalctl -u mydbd -f        # follow logs
 ```
 
 The service runs under a dedicated `mydb` system user with data in
-`/var/lib/mydb` (mode `0750`) and the socket at `/run/mydb/mydb.sock`
-(mode `0666` — database authentication still gates all access).
+`/var/lib/mydb` (mode `0750`) and the socket at `/run/mydb/.s.PGSQL.4442`
+(mode `0666` — database authentication still gates all access). Connect with
+`psql -h /run/mydb -p 4442 -U <user> -d postgres`.
 
 ### Environment Variables
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
 | `MYDB_HOME` | `~/.mydb/` | Engine data root (partitions, system_schema) |
-| `MYDB_SOCKET` | `$MYDB_HOME/mydb.sock` | Unix socket path, overrides default resolution |
+| `MYDB_SOCKET_DIR` | `$MYDB_HOME` | Directory of the Unix socket `.s.PGSQL.<port>` |
+| `MYDB_TCP_PORT` | `4442` | TCP port (see [Protocol](#protocol) for the rest) |
 | `MYDB_INIT_USER` | `root` | Username `build.sh` bootstraps on first run |
 
 ### CLI Reference
@@ -592,8 +572,8 @@ The service runs under a dedicated `mydb` system user with data in
 mydbd init -u <user>                     bootstrap a new engine; prompts for password
 mydbd                                    run the daemon
 
-mydb connect -u <user> [-S <path>]       connect and open a SQL REPL
-                                         -S / --socket overrides $MYDB_SOCKET / $MYDB_HOME
+psql -h <socket dir> -p 4442 -U <user> -d <schema>   connect (Unix socket)
+psql -h 127.0.0.1    -p 4442 -U <user> -d <schema>   connect (TCP)
 ```
 
 ---

@@ -13,14 +13,17 @@ RestartSec=5
 User=mydb
 Group=mydb
 
-# Data home is private (0750). The socket lives in /run/mydb instead, so
-# clients can reach it without entering the private data dir.
+# Data home is private (0750). The socket (.s.PGSQL.<port>) lives in
+# /run/mydb instead, so clients can reach it without entering the private
+# data dir: psql -h /run/mydb -p 4442.
 Environment=MYDB_HOME=/var/lib/mydb
-Environment=MYDB_SOCKET=/run/mydb/mydb.sock
+Environment=MYDB_SOCKET_DIR=/run/mydb
 
-# mydbd always also listens on TCP, alongside the Unix socket. Defaults
-# (0.0.0.0:4442) match these lines already, so they're optional — uncomment
-# to override.
+# mydbd always also listens on TCP, alongside the Unix socket, with the
+# PostgreSQL wire protocol. Defaults (0.0.0.0:4442) match these lines
+# already, so they're optional — uncomment to override. The port also names
+# the socket. Passwords are sent in clear text (no TLS yet): to keep them
+# off the network, bind to 127.0.0.1 or set MYDB_PG_AUTH_HOST=reject.
 #Environment=MYDB_TCP_BIND_ADDR=0.0.0.0
 #Environment=MYDB_TCP_PORT=4442
 

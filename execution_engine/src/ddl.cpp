@@ -134,7 +134,7 @@ int exec_disconnect(ExecContext *ectx,
     strncpy(prev, ectx->conn->current_schema_name, sizeof(prev) - 1);
     prev[sizeof(prev) - 1] = '\0';
 
-    int rc = engine_deactivate_schema(ectx->engine);
+    int rc = engine_deactivate_schema(ectx->engine, ectx->conn_id);
     if (rc != MYDB_OK) {
         snprintf(out, cap, "  Error: failed to disconnect from '%s'", prev);
         return rc;
@@ -172,7 +172,8 @@ int exec_use(ExecContext *ectx, const UseStatement *s,
      * (every DML already committed); with WAL it becomes critical.  The
      * execution engine no longer touches storage directly.
      */
-    int rc = engine_use_schema(ectx->engine, s->schema_name.c_str());
+    int rc = engine_use_schema(ectx->engine, ectx->conn_id,
+                                s->schema_name.c_str());
     if (rc != MYDB_OK) {
         format_error(rc, out, cap, s->schema_name.c_str());
         return rc;
@@ -1320,7 +1321,7 @@ int exec_create_user(ExecContext *ectx,
                             ? nullptr
                             : s->partition_name.c_str();
 
-    int rc = engine_create_user(ectx->engine,
+    int rc = engine_create_user(ectx->engine, ectx->conn_id,
                                 s->username.c_str(),
                                 s->password.c_str(),
                                 part_name,
@@ -1358,7 +1359,8 @@ int exec_drop_user(ExecContext *ectx,
 {
     REQUIRE_LOGIN(ectx);
 
-    int rc = engine_drop_user(ectx->engine, s->username.c_str());
+    int rc = engine_drop_user(ectx->engine, ectx->conn_id,
+                              s->username.c_str());
     if (rc == MYDB_ERR_PERM) {
         snprintf(out, cap,
                  "  Error: only root may drop users, and root cannot be dropped");
@@ -1390,7 +1392,7 @@ int exec_alter_user(ExecContext *ectx,
 
     if (s->action == AlterUserStatement::Action::SET_PASSWORD) {
 
-        int rc = engine_alter_user_password(ectx->engine,
+        int rc = engine_alter_user_password(ectx->engine, ectx->conn_id,
                                             s->username.c_str(),
                                             s->new_password.c_str());
         if (rc == MYDB_ERR_PERM) {
@@ -1417,7 +1419,8 @@ int exec_alter_user(ExecContext *ectx,
             return MYDB_ERR;
         }
 
-        int rc = engine_alter_user_quota(ectx->engine, s->username.c_str(), quota);
+        int rc = engine_alter_user_quota(ectx->engine, ectx->conn_id,
+                                         s->username.c_str(), quota);
         if (rc == MYDB_ERR_PERM) {
             snprintf(out, cap, "  Error: only root may alter quotas");
             return rc;
