@@ -49,6 +49,7 @@ typedef struct {
     struct EngineState   *engine;    /* global: DatabaseFile, SystemSchema, StatsBuffer */
     struct PartitionCtx  *partition; /* per-partition: Catalog, Cache 2, TxnMgr, Storage */
     struct Connection    *conn;      /* per-session: auth state, active schema name */
+    int                   conn_id;   /* that session's handle, for engine_* calls */
     StatsFile            *stats;     /* planner input; NULL = no stats for this schema */
 } ExecContext;
 

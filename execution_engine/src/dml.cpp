@@ -74,7 +74,7 @@ int exec_insert(ExecContext *ectx, const InsertStatement *s,
     REQUIRE_SCHEMA(ectx);
 
     /* write access check */
-    int rc = engine_check_access(ectx->engine, 1);
+    int rc = engine_check_access(ectx->engine, ectx->conn_id, 1);
     if (rc != MYDB_OK) {
         format_error(rc, out, cap, s->table_name.c_str());
         return rc;
@@ -287,7 +287,7 @@ int exec_update(ExecContext *ectx,
     REQUIRE_SCHEMA(ectx);
 
     /* write access check */
-    int rc = engine_check_access(ectx->engine, 1);
+    int rc = engine_check_access(ectx->engine, ectx->conn_id, 1);
     if (rc != MYDB_OK) {
         format_error(rc, out, cap, s->table_name.c_str());
         return rc;
@@ -494,7 +494,7 @@ int exec_delete(ExecContext *ectx,
     REQUIRE_SCHEMA(ectx);
 
     /* write access check */
-    int rc = engine_check_access(ectx->engine, 1);
+    int rc = engine_check_access(ectx->engine, ectx->conn_id, 1);
     if (rc != MYDB_OK) {
         format_error(rc, out, cap, s->table_name.c_str());
         return rc;

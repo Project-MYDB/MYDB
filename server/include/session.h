@@ -1,73 +1,56 @@
 #ifndef MYDB_SESSION_H
 #define MYDB_SESSION_H
 
-#include <stdint.h>
 #include <stdbool.h>
 
-#include "protocol.h"
-#include "crypto.h"     /* MYDB_NONCE_LEN */
+#include "pg_conn.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 /*
- * session.h — per-connection network state (server Layer 3).
+ * session.h — one client's network connection (server Layer 3).
  *
- * A Session owns ONLY the network side of a connection: its socket fd,
- * sequence counters, lifecycle state, and the in-flight auth nonce.  All
- * database state (user, partition, schema, transaction) lives in the
- * engine, reachable through the single bridge field `conn_id`.
+ * In MyDB's terms a Session is the network side of a client (its socket)
+ * and a Connection is its database side (user, partition, schema,
+ * transaction), which the engine owns.  The protocol state, including the
+ * engine conn_id once the client has logged in, lives in `pg`.
  *
- * Slots are a fixed array — no malloc, no fragmentation.  MAX_SESSIONS
- * should not exceed the engine's MAX_CONNECTIONS; if it does, the extra
- * logins simply fail (pool full) and the session is dropped.
+ * Slots are a fixed array; only each PgConn's output buffer is allocated.
+ * MAX_SESSIONS may exceed the engine's MAX_CONNECTIONS; the extra logins
+ * fail with "too many clients".
  */
 
-#define MAX_SESSIONS  32
-
-typedef enum {
-    SESSION_CONNECTING = 0,   /* accepted; handshake not sent yet      */
-    SESSION_AUTHENTICATING,   /* handshake sent; awaiting auth packets */
-    SESSION_READY,            /* authenticated; awaiting SQL           */
-    SESSION_BUSY,             /* engine executing a query              */
-    SESSION_CLOSING           /* QUIT received; cleanup in progress    */
-} SessionState;
+/* More than the engine's MAX_CONNECTIONS (32), so that a client who finds
+ * the engine full is told so after logging in (PostgreSQL: 53300) rather
+ * than being dropped without a word because no session slot was free.  The
+ * surplus also holds connections that have not logged in yet. */
+#define MAX_SESSIONS  64
 
 typedef struct {
-    int          client_fd;              /* socket to this client; -1 if free */
-    int          conn_id;                /* engine handle; -1 until auth      */
-    uint32_t     send_seq;               /* outgoing sequence counter         */
-    uint32_t     recv_seq;               /* incoming sequence counter         */
-    SessionState state;
-    uint8_t      nonce[MYDB_NONCE_LEN];  /* auth challenge; zeroed after use  */
-    bool         active;                 /* false = slot is free              */
+    bool   active;      /* false = slot is free              */
+    int    client_fd;   /* socket to this client; -1 if free */
+    PgConn pg;          /* protocol state and engine conn_id */
 } Session;
 
 typedef struct {
     Session slots[MAX_SESSIONS];
-    int     count;                       /* number of active sessions         */
+    int     count;                       /* number of active sessions */
 } SessionManager;
 
-/* Zero all slots. */
+/* Mark every slot free. */
 void     session_mgr_init(SessionManager *m);
 
-/* Claim a free slot for `client_fd` and initialise it (state CONNECTING,
- * seqs 0, conn_id -1).  Returns the Session*, or NULL if the table is full. */
-Session *session_create(SessionManager *m, int client_fd);
+/* Claim a free slot for `client_fd` and start its protocol state.  Returns
+ * the Session*, or NULL if the table is full. */
+Session *session_create(SessionManager *m, int client_fd,
+                        const PgConfig *cfg, int is_local);
 
-/* Close the socket and release the slot.  Does NOT touch the engine — the
- * caller is responsible for engine_logout(conn_id) first if conn_id >= 0. */
+/* Close the socket, release the protocol state and free the slot.  Does
+ * NOT touch the engine: the caller logs s->pg.conn_id out first if it is
+ * >= 0. */
 void     session_destroy(SessionManager *m, Session *s);
-
-/* Send a packet on this session, advancing its send_seq.  Returns 0/-1. */
-int      session_send(Session *s, PacketType type,
-                      const void *payload, uint32_t len);
-
-/* Receive a packet on this session, advancing its recv_seq.  Returns 0/-1
- * (a sequence mismatch or EOF yields -1 — the caller drops the session). */
-int      session_recv(Session *s, PacketHeader *hdr,
-                      void *payload, uint32_t max_len);
 
 #ifdef __cplusplus
 }

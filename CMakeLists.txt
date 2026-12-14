@@ -35,9 +35,7 @@ endif()
 
 # common_utils — system-wide headers and helpers every module uses:
 # common.h (error codes, Value, Row, FILETYPE_*), file_header, checksum,
-# and crypto (SHA-256 + salt helpers, shared by the engine and the network
-# client; lifted out of engine/ when the client became a second consumer,
-# later folded into common_utils).
+# and crypto (SHA-256 + salt helpers).
 # Built first; storage_engine links it PUBLIC.
 add_subdirectory(common_utils)
 # Storage engine — stateless I/O layer (v3): BufferPool, BTree, Page,
@@ -73,14 +71,11 @@ add_subdirectory(execution_engine)
 # flow, and the bootstrap path. Pulls in crypto helpers (SHA-256 + salt).
 # Engine links query_parser + execution_engine to drive engine_execute_sql.
 add_subdirectory(engine)
-# Server module — listener/protocol/session/auth/dispatch/event-loop library
-# (mydb_server), linked into the mydb-server binary. Built after engine.
+# Server module — listeners, sessions and the event loop (mydb_server), and
+# the PostgreSQL wire protocol (mydb_pgwire). Built after engine.  There is
+# no MyDB client: use psql or any PostgreSQL driver.
 add_subdirectory(server)
-# Client module — socket + REPL library (mydb_client), no engine inside.
-# Built after server (it reuses server/protocol.c); crypto comes from
-# common_utils.
-add_subdirectory(client)
-# `mydb-server` + `mydb-client` executables (thin mains over the libs above).
+# The mydbd executable (a thin main over the libs above).
 add_subdirectory(bin)
 
 # Tests

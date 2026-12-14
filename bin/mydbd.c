@@ -3,9 +3,9 @@
  *   mydbd init -u <username>   first-run engine bootstrap (interactive)
  *   mydbd                      open the engine and serve clients
  *
- * The engine lives entirely inside this binary; clients (mydb) reach it only
- * over the Unix socket.  Engine root resolves from $MYDB_HOME, defaulting to
- * ~/.mydb/.
+ * The engine lives entirely inside this binary; clients reach it only over
+ * the network, with the PostgreSQL wire protocol (e.g. psql).  Engine root
+ * resolves from $MYDB_HOME, defaulting to ~/.mydb/.
  *
  * getpass(3) needs _DEFAULT_SOURCE on glibc — define before any include. */
 #define _DEFAULT_SOURCE
@@ -113,7 +113,7 @@ static int run_daemon(void)
 
     Server srv;
     if (server_init(&srv, &eng) != 0) {
-        fprintf(stderr, "mydbd: failed to bind socket "
+        fprintf(stderr, "mydbd: cannot start the server "
                         "(is another server running?)\n");
         engine_close(&eng);
         return 1;

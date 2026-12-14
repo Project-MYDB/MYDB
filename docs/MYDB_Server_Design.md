@@ -11,6 +11,16 @@
 
 ---
 
+> **Status (2026-12-14):** the MyDB protocol and the `mydb` client described
+> in §6–§9 and §11 have been removed. The server now speaks only the
+> PostgreSQL wire protocol (`server/pg/`), on TCP port 4442 and the Unix
+> socket `<dir>/.s.PGSQL.4442`, where `<dir>` is `$MYDB_SOCKET_DIR`, else
+> `$MYDB_HOME`, else `/run/mydb`. `MYDB_SOCKET` is replaced by
+> `MYDB_SOCKET_DIR`. The client is `psql`. See the README's Protocol section
+> until this document is revised.
+
+---
+
 ## 1. Introduction
 
 ### 1.1 Purpose
