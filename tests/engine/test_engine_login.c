@@ -46,24 +46,26 @@ static void test_password(void)
           "the connection is set up");
     engine_logout(&eng, id);
 
-    CHECK(engine_login_password(&eng, USER, "wrong", &id) == MYDB_ERR_PERM &&
+    CHECK(engine_login_password(&eng, USER, "wrong", &id) == MYDB_ERR_AUTH &&
           id == -1, "wrong password");
-    CHECK(engine_login_password(&eng, USER, "s3cre", &id) == MYDB_ERR_PERM,
+    CHECK(engine_login_password(&eng, USER, "s3cre", &id) == MYDB_ERR_AUTH,
           "a prefix of the password");
     CHECK(engine_login_password(&eng, "nobody", PASS, &id) == MYDB_ERR_NOT_FOUND &&
           id == -1, "unknown user");
-    CHECK(engine_login_password(&eng, USER, "", &id) == MYDB_ERR_PERM,
+    CHECK(engine_login_password(&eng, USER, "", &id) == MYDB_ERR_AUTH,
           "empty password");
 
     char big[ENGINE_MAX_PASSWORD_LEN + 2];
     memset(big, 'x', sizeof(big) - 1);
     big[sizeof(big) - 1] = '\0';
-    CHECK(engine_login_password(&eng, USER, big, &id) == MYDB_ERR_PERM,
+    CHECK(engine_login_password(&eng, USER, big, &id) == MYDB_ERR_AUTH,
           "password over the length limit");
 
     set_active(0);
     CHECK(engine_login_password(&eng, USER, PASS, &id) == MYDB_ERR_PERM &&
           id == -1, "inactive user, right password");
+    CHECK(engine_login_password(&eng, USER, "wrong", &id) == MYDB_ERR_AUTH,
+          "inactive user, wrong password: not told the account is inactive");
     set_active(1);
 
     CHECK(engine_login_password(NULL, USER, PASS, &id) == MYDB_ERR &&

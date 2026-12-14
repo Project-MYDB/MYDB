@@ -30,12 +30,19 @@ static int tests_passed = 0;
 static char tmp_dir[] = "/tmp/mydb_server_XXXXXX";
 static int  fake_engine;        /* only its address is used */
 
+/* A port nothing is listening on right now. */
 static uint16_t free_port(void)
 {
-    TcpListener l;
-    if (tcp_listener_init_ex(&l, "127.0.0.1", 0) != 0) return 0;
-    tcp_listener_close(&l);
-    return l.port;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in a = { .sin_family = AF_INET };
+    inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+    socklen_t len = sizeof(a);
+    uint16_t port = 0;
+    if (bind(fd, (struct sockaddr *)&a, sizeof(a)) == 0 &&
+        getsockname(fd, (struct sockaddr *)&a, &len) == 0)
+        port = ntohs(a.sin_port);
+    close(fd);
+    return port;
 }
 
 static int connect_tcp(uint16_t port)
@@ -101,24 +108,28 @@ static void check_pg_connection(int fd, const char *what)
     close(fd);
 }
 
+static void set_port(uint16_t port)
+{
+    char buf[8];
+    snprintf(buf, sizeof(buf), "%u", port);
+    setenv("MYDB_TCP_PORT", buf, 1);
+}
+
 static void test_routing(void)
 {
-    uint16_t mydb_port = free_port(), pg_port = free_port();
-    char port[8], pg_path[128];
-    snprintf(port, sizeof(port), "%u", mydb_port);
-    setenv("MYDB_TCP_PORT", port, 1);
-    snprintf(port, sizeof(port), "%u", pg_port);
-    setenv("MYDB_PG_PORT", port, 1);
-    snprintf(pg_path, sizeof(pg_path), "%s/.s.PGSQL.%u", tmp_dir, pg_port);
+    uint16_t port = free_port();
+    char pg_path[128];
+    set_port(port);
+    snprintf(pg_path, sizeof(pg_path), "%s/.s.PGSQL.%u", tmp_dir, port);
 
     Server srv;
     CHECK(server_init(&srv, (struct EngineState *)&fake_engine) == 0,
           "server_init");
-    CHECK(srv.pg_tcp_listener.fd >= 0 && srv.pg_tcp_listener.port == pg_port,
-          "pgwire TCP listener on $MYDB_PG_PORT");
-    CHECK(srv.pg_listener.fd >= 0 &&
-          strcmp(srv.pg_listener.socket_path, pg_path) == 0,
-          "pgwire socket .s.PGSQL.<port> beside mydb.sock");
+    CHECK(srv.tcp_listener.fd >= 0 && srv.tcp_listener.port == port,
+          "TCP listener on $MYDB_TCP_PORT");
+    CHECK(srv.listener.fd >= 0 &&
+          strcmp(srv.listener.socket_path, pg_path) == 0,
+          "socket $MYDB_SOCKET_DIR/.s.PGSQL.<port>");
 
     fflush(stdout);
     pid_t pid = fork();
@@ -128,49 +139,66 @@ static void test_routing(void)
         _exit(0);
     }
 
-    check_pg_connection(connect_tcp(pg_port), "pg TCP");
-    check_pg_connection(connect_unix(pg_path), "pg Unix");
-
-    int fd = connect_tcp(mydb_port);
-    CHECK(fd >= 0 && readable(fd, 2000), "MyDB TCP still gets the handshake");
-    close(fd);
+    check_pg_connection(connect_tcp(port), "TCP");
+    check_pg_connection(connect_unix(pg_path), "Unix");
 
     kill(pid, SIGKILL);
     waitpid(pid, NULL, 0);
 
     server_shutdown(&srv);
-    CHECK(access(pg_path, F_OK) != 0, "shutdown removes the pgwire socket");
+    CHECK(access(pg_path, F_OK) != 0, "shutdown removes the socket");
 }
 
-static void test_pg_unavailable(void)
+static void test_default_port(void)
 {
-    /* Someone else already owns both the port and the socket path. */
-    TcpListener tcp;
-    Listener    sock;
-    char port[8], pg_path[128];
-    setenv("MYDB_TCP_PORT", "", 1);
-    CHECK(tcp_listener_init_ex(&tcp, "127.0.0.1", 0) == 0, "occupy a port");
-    snprintf(pg_path, sizeof(pg_path), "%s/.s.PGSQL.%u", tmp_dir, tcp.port);
-    CHECK(listener_init_path(&sock, pg_path) == 0, "occupy the socket path");
+    unsetenv("MYDB_TCP_PORT");
+    TcpListener l;
+    int up = tcp_listener_init(&l) == 0;
+    CHECK(l.port == 4442, "default port 4442, not PostgreSQL's 5432");
+    if (up) tcp_listener_close(&l);
+}
 
-    snprintf(port, sizeof(port), "%u", tcp.port);
-    setenv("MYDB_PG_PORT", port, 1);
-    snprintf(port, sizeof(port), "%u", free_port());
-    setenv("MYDB_TCP_PORT", port, 1);
+static void test_port_in_use(void)
+{
+    /* Someone else already owns the port. */
+    uint16_t port = free_port();
+    set_port(port);
+    TcpListener tcp;
+    CHECK(tcp_listener_init(&tcp) == 0, "occupy a port");
 
     Server srv;
-    CHECK(server_init(&srv, (struct EngineState *)&fake_engine) == 0,
-          "server starts without pgwire");
-    CHECK(srv.pg_listener.fd == -1 && srv.pg_tcp_listener.fd == -1,
-          "both pgwire listeners are off");
-    server_shutdown(&srv);
+    char pg_path[128];
+    snprintf(pg_path, sizeof(pg_path), "%s/.s.PGSQL.%u", tmp_dir, port);
+    fprintf(stderr, "(an expected error follows)\n");
+    CHECK(server_init(&srv, (struct EngineState *)&fake_engine) == -1,
+          "server does not start");
+    CHECK(access(pg_path, F_OK) != 0, "and leaves no socket behind");
+    tcp_listener_close(&tcp);
+}
 
+static void test_socket_in_use(void)
+{
+    /* Someone else (PostgreSQL, say) is serving on the socket path. */
+    uint16_t port = free_port();
+    set_port(port);
+    char pg_path[128];
+    snprintf(pg_path, sizeof(pg_path), "%s/.s.PGSQL.%u", tmp_dir, port);
+    Listener sock;
+    CHECK(listener_init_path(&sock, pg_path) == 0, "occupy the socket path");
+
+    Server srv;
+    fprintf(stderr, "(an expected error follows)\n");
+    CHECK(server_init(&srv, (struct EngineState *)&fake_engine) == -1,
+          "server does not start");
     int fd = connect_unix(pg_path);
     CHECK(fd >= 0, "the other server's socket is left alone");
     if (fd >= 0) close(fd);
 
-    listener_close(&sock);
+    /* ... and the port was given back. */
+    TcpListener tcp;
+    CHECK(tcp_listener_init(&tcp) == 0, "the TCP port is released");
     tcp_listener_close(&tcp);
+    listener_close(&sock);
 }
 
 int main(void)
@@ -178,16 +206,16 @@ int main(void)
     printf("test_server\n");
     if (!mkdtemp(tmp_dir)) { perror("mkdtemp"); return 1; }
 
-    char path[128];
-    snprintf(path, sizeof(path), "%s/mydb.sock", tmp_dir);
-    setenv("MYDB_SOCKET", path, 1);
+    setenv("MYDB_SOCKET_DIR", tmp_dir, 1);
     setenv("MYDB_TCP_BIND_ADDR", "127.0.0.1", 1);
-    /* No engine here, so every PostgreSQL login must be refused. */
+    /* No engine here, so every login must be refused. */
     setenv("MYDB_PG_AUTH_LOCAL", "reject", 1);
     setenv("MYDB_PG_AUTH_HOST", "reject", 1);
 
     test_routing();
-    test_pg_unavailable();
+    test_default_port();
+    test_port_in_use();
+    test_socket_in_use();
 
     rmdir(tmp_dir);
     printf("%d/%d checks passed\n", tests_passed, tests_run);

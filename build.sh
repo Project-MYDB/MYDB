@@ -1,18 +1,19 @@
 #!/usr/bin/env bash
 # build.sh — configure, build, install, and (first-run) bootstrap MyDB.
 #
-# Builds the two binaries and symlinks both into ~/.local/bin so they
-# resolve as bare commands from anywhere:
+# Builds the daemon and symlinks it into ~/.local/bin so it resolves as a
+# bare command from anywhere:
 #
 #   mydbd                 # the daemon (server-side engine)
-#   mydb  connect -u root # the light client REPL
+#
+# Clients speak the PostgreSQL wire protocol, so the client is psql.
 #
 # On the first build (engine not yet bootstrapped) it also runs the
 # interactive bootstrap (`mydbd init`), prompting for the root password.
 # After this succeeds:
 #
 #   mydbd                  # start the server (foreground)
-#   mydb connect -u root   # in another terminal: log in and run SQL
+#   psql -h ~/.mydb -p 4442 -U root -d postgres   # in another terminal
 #
 # Usage:
 #   ./build.sh           # incremental build + install (+ init on first run)
@@ -42,13 +43,13 @@ cmake -S . -B build
 echo "==> building"
 cmake --build build
 
-# Install: symlink both binaries into a directory on $PATH.
+# Install: symlink the daemon into a directory on $PATH.
 # ~/.local/bin is on PATH by default on Fedora and most modern distros
 # (per systemd / XDG). Symlinks (not copies) mean subsequent rebuilds are
 # picked up automatically — no re-install after every change.
 INSTALL_DIR="$HOME/.local/bin"
 mkdir -p "$INSTALL_DIR"
-for b in mydbd mydb; do
+for b in mydbd; do
     ln -sf "$PWD/build/bin/$b" "$INSTALL_DIR/$b"
     echo "==> installed: $INSTALL_DIR/$b -> $PWD/build/bin/$b"
 done
@@ -59,7 +60,7 @@ case ":${PATH:-}:" in
     *)
         echo
         echo "WARNING: $INSTALL_DIR is not on \$PATH."
-        echo "  Add this to your shell rc so 'mydbd' / 'mydb' resolve:"
+        echo "  Add this to your shell rc so 'mydbd' resolves:"
         echo "    export PATH=\"\$HOME/.local/bin:\$PATH\""
         ;;
 esac
@@ -84,4 +85,4 @@ fi
 echo
 echo "Done."
 echo "  Start the server :  mydbd"
-echo "  Connect a client :  mydb connect -u $INIT_USER"
+echo "  Connect a client :  psql -h $MYDB_DIR -p 4442 -U $INIT_USER -d postgres"

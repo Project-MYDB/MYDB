@@ -164,10 +164,14 @@ int pg_auth_password(PgConn *pc, int fd, struct EngineState *eng)
     if (rc == MYDB_ERR_FULL)
         pg_conn_fatal(pc, fd, SQLSTATE_TOO_MANY_CONNECTIONS,
                       "sorry, too many clients already");
-    else if (rc == MYDB_ERR_NOT_FOUND || rc == MYDB_ERR_PERM)
+    else if (rc == MYDB_ERR_NOT_FOUND || rc == MYDB_ERR_AUTH)
         /* The same answer for a wrong password and an unknown user. */
         pg_conn_fatal(pc, fd, SQLSTATE_INVALID_PASSWORD,
                       "password authentication failed for user \"%s\"", pc->user);
+    else if (rc == MYDB_ERR_PERM)
+        /* Only after the right password, as in PostgreSQL (NOLOGIN). */
+        pg_conn_fatal(pc, fd, SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION,
+                      "role \"%s\" is not permitted to log in", pc->user);
     else
         pg_conn_fatal(pc, fd, SQLSTATE_INTERNAL_ERROR, "login failed");
     return -1;

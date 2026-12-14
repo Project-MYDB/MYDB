@@ -33,9 +33,10 @@ static int tests_passed = 0;
 
 static EngineState eng;
 static int sv[2];
-static PgConn *pc;
+static PgConn  conn;
+static PgConn *pc = &conn;
 
-static const PgConfig CFG_PASSWORD = { 0, PG_AUTH_PASSWORD, PG_AUTH_PASSWORD };
+static const PgConfig CFG_PASSWORD = { PG_AUTH_PASSWORD, PG_AUTH_PASSWORD };
 
 /* ---- building what the client sends ---- */
 
@@ -161,14 +162,13 @@ static int last_is_error(const char *state)
 static void open_conn(const PgConfig *cfg, int is_local)
 {
     socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
-    pc = pg_conn_create(cfg, is_local);
+    pg_conn_init(pc, cfg, is_local);
 }
 
 static void close_conn(void)
 {
-    if (pc && pc->conn_id >= 0) engine_logout(&eng, pc->conn_id);
-    pg_conn_free(pc);
-    pc = NULL;
+    if (pc->conn_id >= 0) engine_logout(&eng, pc->conn_id);
+    pg_conn_release(pc);
     close(sv[0]);
     close(sv[1]);
 }

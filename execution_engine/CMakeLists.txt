@@ -40,8 +40,8 @@ target_include_directories(execution_engine PUBLIC
 
 # engine.h and system_schema.h are needed by implementation files but
 # must not be exposed as part of this library's public interface.
-# engine.h includes crypto.h (SALT_LEN / SHA256_DIGEST_LEN /
-# MYDB_NONCE_LEN for the network-login signatures). crypto.h now lives in
+# engine.h includes crypto.h (SALT_LEN / SHA256_DIGEST_LEN for the
+# login signatures). crypto.h now lives in
 # common_utils, whose include path arrives through partition_manager ->
 # storage_engine's PUBLIC link, so it needs no path of its own here.
 target_include_directories(execution_engine PRIVATE

@@ -132,6 +132,7 @@
 #define MYDB_ERR_BAD_FILE_TYPE (-11)   /* file_type field doesn't match expected */
 #define MYDB_ERR_BAD_VERSION   (-12)   /* on-disk version newer than this binary */
 #define MYDB_ERR_BAD_CHECKSUM  (-13)   /* file or page checksum mismatch */
+#define MYDB_ERR_AUTH          (-14)   /* login failed: wrong password */
 
 /* ------------------------------------------------------------------ */
 /*  Data types supported by MyDB                                      */

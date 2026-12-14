@@ -32,11 +32,12 @@ static int tests_passed = 0;
 
 static EngineState eng;
 static int sv[2];
-static PgConn *pc;
+static PgConn  conn;
+static PgConn *pc = &conn;
 
-static const PgConfig CFG_PASSWORD = { 0, PG_AUTH_PASSWORD, PG_AUTH_PASSWORD };
-static const PgConfig CFG_SCRAM    = { 0, PG_AUTH_SCRAM,    PG_AUTH_SCRAM };
-static const PgConfig CFG_REJECT   = { 0, PG_AUTH_REJECT,   PG_AUTH_REJECT };
+static const PgConfig CFG_PASSWORD = { PG_AUTH_PASSWORD, PG_AUTH_PASSWORD };
+static const PgConfig CFG_SCRAM    = { PG_AUTH_SCRAM,    PG_AUTH_SCRAM };
+static const PgConfig CFG_REJECT   = { PG_AUTH_REJECT,   PG_AUTH_REJECT };
 
 /* ---- building what the client sends ---- */
 
@@ -162,14 +163,13 @@ static int last_is_error(const char *state)
 static void open_conn(const PgConfig *cfg, int is_local)
 {
     socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
-    pc = pg_conn_create(cfg, is_local);
+    pg_conn_init(pc, cfg, is_local);
 }
 
 static void close_conn(void)
 {
-    if (pc && pc->conn_id >= 0) engine_logout(&eng, pc->conn_id);
-    pg_conn_free(pc);
-    pc = NULL;
+    if (pc->conn_id >= 0) engine_logout(&eng, pc->conn_id);
+    pg_conn_release(pc);
     close(sv[0]);
     close(sv[1]);
 }
@@ -276,7 +276,8 @@ static void test_password(void)
     close_conn();
     set_root_active(0);
     CHECK(login(&CFG_PASSWORD, 0, USER, NULL, PASS) == -1 &&
-          last_is_fatal("28P01", NULL), "inactive user, right password");
+          last_is_fatal("28000", "is not permitted to log in"),
+          "inactive user, right password: 28000");
     close_conn();
     set_root_active(1);
 
@@ -333,7 +334,7 @@ static void test_password(void)
 static void test_methods_by_transport(void)
 {
     printf("\n[method per transport]\n");
-    PgConfig c = { 0, PG_AUTH_PASSWORD, PG_AUTH_REJECT };
+    PgConfig c = { PG_AUTH_PASSWORD, PG_AUTH_REJECT };
     CHECK(login(&c, 1, USER, NULL, PASS) == 0 && pc->state == PG_ST_READY,
           "Unix socket uses auth_local (password)");
     close_conn();
@@ -417,9 +418,8 @@ static void test_config(void)
     PgConfig c;
     unsetenv("MYDB_PG_AUTH_LOCAL");
     unsetenv("MYDB_PG_AUTH_HOST");
-    unsetenv("MYDB_PG_PORT");
     pg_config_load(&c);
-    CHECK(c.port == 5432 && c.auth_local == PG_AUTH_PASSWORD &&
+    CHECK(c.auth_local == PG_AUTH_PASSWORD &&
           c.auth_host == PG_AUTH_PASSWORD, "defaults");
     setenv("MYDB_PG_AUTH_LOCAL", "reject", 1);
     setenv("MYDB_PG_AUTH_HOST", "reject", 1);

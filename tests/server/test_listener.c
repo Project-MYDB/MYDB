@@ -99,38 +99,72 @@ static void test_unix_failure(void)
 
 static void test_unix_default(void)
 {
-    char path[108];
-    snprintf(path, sizeof(path), "%s/env.sock", tmp_dir);
-    setenv("MYDB_SOCKET", path, 1);
+    char path[108], want[108];
+    setenv("MYDB_SOCKET_DIR", tmp_dir, 1);
+    snprintf(want, sizeof(want), "%s/.s.PGSQL.4442", tmp_dir);
+    CHECK(listener_socket_path(path, sizeof(path), 4442) == 0 &&
+          strcmp(path, want) == 0, "$MYDB_SOCKET_DIR/.s.PGSQL.<port>");
 
     Listener l;
-    CHECK(listener_init(&l) == 0 && strcmp(l.socket_path, path) == 0 &&
-          unix_accepts(&l), "listener_init still follows $MYDB_SOCKET");
+    CHECK(listener_init(&l, 4442) == 0 && strcmp(l.socket_path, want) == 0 &&
+          unix_accepts(&l), "listener_init listens there");
+
+    Listener other;
+    CHECK(listener_init(&other, 4442) == -1 && other.fd == -1 &&
+          unix_accepts(&l), "a live socket is not taken over");
     listener_close(&l);
-    unsetenv("MYDB_SOCKET");
+
+    unsetenv("MYDB_SOCKET_DIR");
+    setenv("MYDB_HOME", "/srv/home", 1);
+    CHECK(listener_socket_path(path, sizeof(path), 5) == 0 &&
+          strcmp(path, "/srv/home/.s.PGSQL.5") == 0, "else $MYDB_HOME");
+    unsetenv("MYDB_HOME");
+    CHECK(listener_socket_path(path, sizeof(path), 4442) == 0 &&
+          strcmp(path, "/run/mydb/.s.PGSQL.4442") == 0, "else /run/mydb");
+    CHECK(listener_socket_path(path, 10, 4442) == -1, "too long for the buffer");
+}
+
+/* A port nothing is listening on right now. */
+static uint16_t free_port(void)
+{
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in a = { .sin_family = AF_INET };
+    inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+    socklen_t len = sizeof(a);
+    uint16_t port = 0;
+    if (bind(fd, (struct sockaddr *)&a, sizeof(a)) == 0 &&
+        getsockname(fd, (struct sockaddr *)&a, &len) == 0)
+        port = ntohs(a.sin_port);
+    close(fd);
+    return port;
 }
 
 static void test_tcp(void)
 {
     TcpListener a, b;
-    CHECK(tcp_listener_init_ex(&a, "127.0.0.1", 0) == 0, "listen on port 0");
-    CHECK(a.port != 0, "chosen port is recorded");
-    CHECK(tcp_accepts(&a), "connection accepted");
-    CHECK(tcp_listener_init_ex(&b, "127.0.0.1", a.port) == -1 && b.fd == -1,
-          "busy port fails, fd is -1");
-    CHECK(tcp_listener_init_ex(&b, "not-an-address", 0) == -1 && b.fd == -1,
-          "bad address fails, fd is -1");
-    tcp_listener_close(&a);
-
-    /* a.port was just released, so it is free to reuse. */
     char port[8];
-    snprintf(port, sizeof(port), "%u", a.port);
+    snprintf(port, sizeof(port), "%u", free_port());
     setenv("MYDB_TCP_BIND_ADDR", "127.0.0.1", 1);
     setenv("MYDB_TCP_PORT", port, 1);
-    CHECK(tcp_listener_init(&b) == 0 && b.port == a.port &&
-          strcmp(b.bind_addr, "127.0.0.1") == 0 && tcp_accepts(&b),
-          "tcp_listener_init still follows the environment");
-    tcp_listener_close(&b);
+    CHECK(tcp_listener_init(&a) == 0 && strcmp(a.bind_addr, "127.0.0.1") == 0 &&
+          a.port == (uint16_t)atoi(port), "follows the environment");
+    CHECK(tcp_accepts(&a), "connection accepted");
+    CHECK(tcp_listener_init(&b) == -1 && b.fd == -1,
+          "busy port fails, fd is -1");
+
+    setenv("MYDB_TCP_PORT", "70000", 1);
+    TcpListener c;
+    int up = tcp_listener_init(&c) == 0;
+    CHECK(c.port == TCP_LISTENER_DEFAULT_PORT, "a bad port falls back to 4442");
+    if (up) tcp_listener_close(&c);
+
+    setenv("MYDB_TCP_PORT", port, 1);
+    setenv("MYDB_TCP_BIND_ADDR", "not-an-address", 1);
+    tcp_listener_close(&a);
+    CHECK(tcp_listener_init(&b) == -1 && b.fd == -1,
+          "bad address fails, fd is -1");
+    unsetenv("MYDB_TCP_BIND_ADDR");
+    unsetenv("MYDB_TCP_PORT");
 }
 
 int main(void)

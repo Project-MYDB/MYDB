@@ -32,16 +32,6 @@ static PgAuthMethod method_from_env(const char *name)
 
 void pg_config_load(PgConfig *cfg)
 {
-    cfg->port = PG_DEFAULT_PORT;
-
-    const char *env = getenv("MYDB_PG_PORT");
-    if (env && env[0] != '\0') {
-        char *end;
-        long port = strtol(env, &end, 10);
-        if (*end == '\0' && port > 0 && port <= 65535)
-            cfg->port = (uint16_t)port;
-    }
-
     cfg->auth_local = method_from_env("MYDB_PG_AUTH_LOCAL");
     cfg->auth_host  = method_from_env("MYDB_PG_AUTH_HOST");
 }

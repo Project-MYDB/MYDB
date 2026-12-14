@@ -4,7 +4,7 @@
 #include <stddef.h>
 
 #include "common.h"
-#include "crypto.h"           /* SALT_LEN, SHA256_DIGEST_LEN, MYDB_NONCE_LEN */
+#include "crypto.h"           /* SALT_LEN, SHA256_DIGEST_LEN */
 #include "database_file.h"
 #include "relation_def.h"
 #include "system_schema.h"
@@ -67,7 +67,7 @@ typedef struct EngineState {
     /* Index into conn_pool.conns of the connection whose request is currently
      * being served, or -1 when none.  Set at the top of each public entry
      * point (engine_execute_sql / engine_login* / engine_logout) and cleared
-     * on return; cur_conn() resolves it.  Safe as a single field only because
+     * on return.  Safe as a single field only because
      * execution is single-threaded (the server's poll loop runs one statement
      * at a time).  When concurrency lands this becomes thread-local or moves
      * fully into ExecContext. */
@@ -136,7 +136,7 @@ int engine_close(EngineState *eng);
  *                     catalog and its embedded StorageEngine)
  *
  * On any failure the partially-initialised state is cleaned up and
- * MYDB_ERR / MYDB_ERR_NOT_FOUND / MYDB_ERR_PERM is returned.
+ * MYDB_ERR / MYDB_ERR_NOT_FOUND / MYDB_ERR_AUTH / MYDB_ERR_PERM is returned.
  * On success *out is fully ready and engine_close() will tear it down. */
 int engine_start(const char *root_dir,
                  const char *username,
@@ -153,11 +153,12 @@ int engine_start(const char *root_dir,
  * slot, acquires the user's partition (if owned), and stamps last_login.
  * Also makes the new session the active connection so an embedded
  * single-session caller's engine_execute_sql works without a conn_id.
- * The network server uses engine_login_response instead.
+ * The network server uses engine_login_password instead.
  *
  * Returns:
  *   MYDB_ERR_NOT_FOUND  unknown username
- *   MYDB_ERR_PERM       wrong password OR is_active==0
+ *   MYDB_ERR_AUTH       wrong password
+ *   MYDB_ERR_PERM       is_active == 0
  *   MYDB_ERR            connection pool full / partition load failure */
 int engine_login(EngineState *eng,
                  const char *username, const char *password);
@@ -172,7 +173,7 @@ int engine_login(EngineState *eng,
 #define ENGINE_MAX_PASSWORD_LEN  256
 
 /* PostgreSQL-protocol login.  Opens a session like
- * engine_login_response does and writes the new conn_id (>= 0) to
+ * engine_login does and writes the new conn_id (>= 0) to
  * *conn_id_out, which is -1 on any failure.  It does not touch the "active
  * connection" an embedded caller relies on.
  *
@@ -183,30 +184,13 @@ int engine_login(EngineState *eng,
  *
  * Returns:
  *   MYDB_ERR_NOT_FOUND  unknown username
- *   MYDB_ERR_PERM       wrong password, or is_active == 0
+ *   MYDB_ERR_AUTH       wrong, empty or too long password
+ *   MYDB_ERR_PERM       right password, but is_active == 0
  *   MYDB_ERR_FULL       connection pool full
  *   MYDB_ERR            partition load failure, bad arguments
- * (the caller reports NOT_FOUND and PERM identically). */
+ * (the caller must report NOT_FOUND and AUTH identically). */
 int engine_login_password(EngineState *eng, const char *username,
                           const char *password, int *conn_id_out);
-
-/* Look up a user's password salt for the challenge-response handshake.
- * Copies SALT_LEN bytes into salt_out.  MYDB_ERR_NOT_FOUND for an unknown
- * user (the auth handler answers with a fake salt to avoid leaking which
- * usernames exist). */
-int engine_get_user_salt(EngineState *eng, const char *username,
-                         uint8_t salt_out[SALT_LEN]);
-
-/* Network login via challenge-response.  The client sends
- * response = SHA-256(nonce || SHA-256(salt || password)); the engine
- * recomputes it from the stored hash and the server-issued nonce and
- * compares.  On success opens a session and writes the new conn_id (>= 0)
- * to *conn_id_out.  Returns MYDB_ERR_NOT_FOUND / MYDB_ERR_PERM on auth
- * failure (the caller reports both identically), MYDB_ERR otherwise. */
-int engine_login_response(EngineState *eng, const char *username,
-                          const uint8_t response[SHA256_DIGEST_LEN],
-                          const uint8_t nonce[MYDB_NONCE_LEN],
-                          int *conn_id_out);
 
 /* Close a network session: roll back any open transaction, drop the
  * connection's reference on its partition (flush + evict at refcount 0),
@@ -332,7 +316,7 @@ int engine_alter_user_quota(EngineState *eng, int conn_id,
 /*                                                                    */
 /*  The single door the server (and embedded callers) use to run a    */
 /*  SQL string for a given connection. `conn_id` is the handle from    */
-/*  engine_login_response (or 0 for the embedded single-session path); */
+/*  engine_login_password (or 0 for the embedded single-session path); */
 /*  the engine scopes the statement to that connection. The pipeline:  */
 /*    1. parser_parse(sql)              -> opaque AST handle           */
 /*    2. exec_engine_execute(eng, ast)  -> walks AST, writes result    */

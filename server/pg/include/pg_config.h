@@ -7,8 +7,6 @@
 extern "C" {
 #endif
 
-#define PG_DEFAULT_PORT  5432
-
 /* How a PostgreSQL client proves who it is ("hba-lite").
  *   PASSWORD  cleartext password (code 3): readable on the network, as
  *             there is no TLS, so keep it to the socket or localhost
@@ -20,13 +18,14 @@ typedef enum {
     PG_AUTH_REJECT
 } PgAuthMethod;
 
+/* The port is not here: there is one, the TCP listener's (tcp_listener.h),
+ * which also names the Unix socket .s.PGSQL.<port>. */
 typedef struct {
-    uint16_t     port;         /* TCP port, and the N in .s.PGSQL.N      */
     PgAuthMethod auth_local;   /* connections on the Unix socket          */
     PgAuthMethod auth_host;    /* connections over TCP                     */
 } PgConfig;
 
-/* Read $MYDB_PG_PORT, $MYDB_PG_AUTH_LOCAL and $MYDB_PG_AUTH_HOST.  Unset
+/* Read $MYDB_PG_AUTH_LOCAL and $MYDB_PG_AUTH_HOST.  Unset
  * or invalid values give the defaults (an invalid one is reported on
  * stderr).  Until SCRAM is written both methods default to PASSWORD. */
 void pg_config_load(PgConfig *cfg);

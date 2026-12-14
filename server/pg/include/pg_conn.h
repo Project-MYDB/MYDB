@@ -16,9 +16,9 @@ struct EngineState;
 /*
  * pg_conn.h — per-connection pgwire state.
  *
- * One PgConn hangs off each server Session that arrived on a PostgreSQL
- * listener.  This layer is handed the socket fd and the engine and never
- * sees Session, so mydb_pgwire does not depend on mydb_server.
+ * Each server Session holds one PgConn.  This layer is handed the socket fd
+ * and the engine and never sees Session, so mydb_pgwire does not depend on
+ * mydb_server.
  *
  * The client speaks first: nothing is sent when the connection is accepted.
  */
@@ -61,12 +61,12 @@ typedef struct PgConn {
     PgBuf          out;            /* pending output                       */
 } PgConn;
 
-/* A new connection in PG_ST_STARTUP, or NULL if out of memory. */
-PgConn *pg_conn_create(const PgConfig *cfg, int is_local);
+/* Start a new connection in PG_ST_STARTUP.  Allocates nothing yet. */
+void    pg_conn_init(PgConn *pc, const PgConfig *cfg, int is_local);
 
-/* Release it.  Does not close the socket or log the session out.  NULL is
- * allowed. */
-void    pg_conn_free(PgConn *pc);
+/* Free its output buffer and wipe it, leaving conn_id -1.  Does not close
+ * the socket or log the session out.  NULL is allowed. */
+void    pg_conn_release(PgConn *pc);
 
 /* Set the read and write timeouts on a PG socket. */
 void    pg_conn_set_timeouts(int fd);

@@ -73,9 +73,9 @@ static uint64_t now_yyyymmddhhmmss(void)
  *  Connection slots — the engine owns the master ConnectionPool.
  *
  *  A conn_id IS the slot index (0..MAX_CONNECTIONS-1); -1 means "none".
- *  cur_conn() returns the connection whose request is currently in flight
- *  (eng->active_conn), set by the public entry points.  Single-threaded:
- *  exactly one request runs at a time, so one active_conn field suffices.
+ *  Every entry point takes the conn_id it acts on; eng->active_conn only
+ *  records which request is in flight.  Single-threaded: exactly one
+ *  request runs at a time, so one active_conn field suffices.
  * ==================================================================== */
 
 /* Resolve a conn_id to its Connection*, or NULL if out of range / not live. */
@@ -84,14 +84,6 @@ static Connection *conn_at(EngineState *eng, int conn_id)
     if (!eng || conn_id < 0 || conn_id >= MAX_CONNECTIONS) return NULL;
     Connection *c = &eng->conn_pool.conns[conn_id];
     return c->logged_in ? c : NULL;
-}
-
-/* The connection whose request is currently being served. */
-static Connection *cur_conn(EngineState *eng)
-{
-    int idx = eng->active_conn;
-    if (idx < 0 || idx >= MAX_CONNECTIONS) idx = 0;   /* defensive fallback */
-    return &eng->conn_pool.conns[idx];
 }
 
 /* Claim a free connection slot.  Returns its index (the conn_id) or -1 when
@@ -141,12 +133,6 @@ static PartitionCtx *engine_find_partition(EngineState *eng, uint32_t pid)
 static PartitionCtx *conn_partition(EngineState *eng, const Connection *c)
 {
     return engine_find_partition(eng, c->partition_id);
-}
-
-/* The PartitionCtx for the current connection, or NULL if it has none. */
-static PartitionCtx *cur_partition(EngineState *eng)
-{
-    return conn_partition(eng, cur_conn(eng));
 }
 
 /* Get-or-load the PartitionCtx for (pid, path) and add one reference.
@@ -406,9 +392,9 @@ int engine_start(const char *root_dir,
 /* Open a fresh session for an already-authenticated user: claim a connection
  * slot, acquire the user's partition (if they own one), stamp last_login, and
  * populate the slot.  On success returns MYDB_OK and writes the new conn_id
- * (slot index) to *conn_id_out.  Shared by engine_login (plaintext, local) and
- * engine_login_response (network challenge-response).  `u` is updated with the
- * new last_login. */
+ * (slot index) to *conn_id_out.  Shared by engine_login (local, embedded) and
+ * engine_login_password (the network server).  `u` is updated with the new
+ * last_login. */
 static int session_open(EngineState *eng, UserSlot *u,
                         const char *username, int *conn_id_out)
 {
@@ -456,7 +442,7 @@ static int session_open(EngineState *eng, UserSlot *u,
 }
 
 /* Plaintext login (local / bootstrap path, e.g. engine_start + tests).  The
- * network server uses engine_login_response instead.  On success the new
+ * network server uses engine_login_password instead.  On success the new
  * session is also made the active connection so the embedded single-session
  * caller's subsequent engine_execute_sql works. */
 int engine_login(EngineState *eng,
@@ -473,63 +459,13 @@ int engine_login(EngineState *eng,
     uint8_t computed[SHA256_DIGEST_LEN];
     crypto_hash_password(password, u.password_salt, computed);
     if (memcmp(computed, u.password_hash, SHA256_DIGEST_LEN) != 0)
-        return MYDB_ERR_PERM;
+        return MYDB_ERR_AUTH;
 
     int conn_id = -1;
     rc = session_open(eng, &u, username, &conn_id);
     if (rc != MYDB_OK) return rc;
     eng->active_conn = conn_id;          /* embedded path: make it current */
     return MYDB_OK;
-}
-
-/* Look up a user's password salt for the network challenge-response handshake.
- * Copies SALT_LEN bytes into salt_out.  Returns MYDB_ERR_NOT_FOUND for an
- * unknown user (the auth handler answers with a fake salt to avoid leaking
- * which usernames exist). */
-int engine_get_user_salt(EngineState *eng, const char *username,
-                         uint8_t salt_out[SALT_LEN])
-{
-    if (!eng || !username || !salt_out) return MYDB_ERR;
-    UserSlot u;
-    int rc = users_find_by_name(&eng->system_schema.users, username, &u);
-    if (rc != MYDB_OK) return rc;
-    memcpy(salt_out, u.password_salt, SALT_LEN);
-    return MYDB_OK;
-}
-
-/* Network login: verify a challenge-response and open a session.
- *
- *   stored_hash = SHA-256(salt || password)          (already on disk)
- *   client sends response = SHA-256(nonce || stored_hash)
- *   we recompute the same and compare.
- *
- * On success writes the new conn_id (>= 0) to *conn_id_out and returns
- * MYDB_OK.  MYDB_ERR_NOT_FOUND (unknown user) and MYDB_ERR_PERM (bad
- * response / inactive) are both reported as auth failure by the caller. */
-int engine_login_response(EngineState *eng, const char *username,
-                          const uint8_t response[SHA256_DIGEST_LEN],
-                          const uint8_t nonce[MYDB_NONCE_LEN],
-                          int *conn_id_out)
-{
-    if (!eng || !username || !response || !nonce || !conn_id_out)
-        return MYDB_ERR;
-    *conn_id_out = -1;
-
-    UserSlot u;
-    int rc = users_find_by_name(&eng->system_schema.users, username, &u);
-    if (rc != MYDB_OK) return rc;        /* MYDB_ERR_NOT_FOUND */
-    if (!u.is_active) return MYDB_ERR_PERM;
-
-    /* expected = SHA-256(nonce || stored_hash) */
-    uint8_t buf[MYDB_NONCE_LEN + SHA256_DIGEST_LEN];
-    memcpy(buf, nonce, MYDB_NONCE_LEN);
-    memcpy(buf + MYDB_NONCE_LEN, u.password_hash, SHA256_DIGEST_LEN);
-    uint8_t expected[SHA256_DIGEST_LEN];
-    sha256(buf, sizeof(buf), expected);
-    if (memcmp(expected, response, SHA256_DIGEST_LEN) != 0)
-        return MYDB_ERR_PERM;
-
-    return session_open(eng, &u, username, conn_id_out);
 }
 
 /* PostgreSQL-protocol login (declared in engine.h). */
@@ -540,7 +476,7 @@ int engine_login_password(EngineState *eng, const char *username,
     *conn_id_out = -1;
 
     size_t pw_len = strlen(password);
-    if (pw_len == 0 || pw_len > ENGINE_MAX_PASSWORD_LEN) return MYDB_ERR_PERM;
+    if (pw_len == 0 || pw_len > ENGINE_MAX_PASSWORD_LEN) return MYDB_ERR_AUTH;
 
     UserSlot u;
     int rc = users_find_by_name(&eng->system_schema.users, username, &u);
@@ -558,8 +494,8 @@ int engine_login_password(EngineState *eng, const char *username,
     explicit_bzero(computed, sizeof(computed));
 
     if (!known)       return MYDB_ERR_NOT_FOUND;
-    if (differs)      return MYDB_ERR_PERM;
-    if (!u.is_active) return MYDB_ERR_PERM;
+    if (differs)      return MYDB_ERR_AUTH;
+    if (!u.is_active) return MYDB_ERR_PERM;   /* only told after the password */
 
     return session_open(eng, &u, username, conn_id_out);
 }
@@ -1042,9 +978,8 @@ int engine_execute_sql(EngineState *eng, int conn_id, const char *sql,
 {
     if (!eng || !sql || !result_out || result_cap == 0) return MYDB_ERR;
 
-    /* Scope the statement to the requesting connection.  cur_conn() and every
-     * engine helper it reaches resolve through eng->active_conn for the
-     * duration of this call (single-threaded: one statement at a time). */
+    /* Scope the statement to the requesting connection: `c` and its
+     * partition are handed down to everything the statement reaches. */
     Connection *c = conn_at(eng, conn_id);
     if (!c) { eng->active_conn = -1; return MYDB_ERR_PERM; }
     eng->active_conn = conn_id;
@@ -1066,7 +1001,7 @@ int engine_execute_sql(EngineState *eng, int conn_id, const char *sql,
      * opened/created under system_schema/stats/).  The planner reads it and
      * ANALYZE writes through it; NULL means no schema active. */
     ExecContext ectx;
-    PartitionCtx *part = cur_partition(eng);
+    PartitionCtx *part = conn_partition(eng, c);
     ectx.engine    = eng;
     ectx.partition = part;
     ectx.conn      = c;

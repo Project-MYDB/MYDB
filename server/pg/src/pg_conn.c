@@ -13,24 +13,24 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 
-PgConn *pg_conn_create(const PgConfig *cfg, int is_local)
+void pg_conn_init(PgConn *pc, const PgConfig *cfg, int is_local)
 {
-    PgConn *pc = calloc(1, sizeof(*pc));
-    if (!pc) return NULL;
+    memset(pc, 0, sizeof(*pc));
     pc->state         = PG_ST_STARTUP;
     pc->cfg           = cfg;
     pc->is_local      = is_local;
     pc->conn_id       = -1;
     pc->auth_deadline = pg_now() + PG_AUTH_TIMEOUT_SEC;
     pgbuf_init(&pc->out);
-    return pc;
 }
 
-void pg_conn_free(PgConn *pc)
+void pg_conn_release(PgConn *pc)
 {
     if (!pc) return;
     pgbuf_free(&pc->out);
-    free(pc);
+    memset(pc, 0, sizeof(*pc));
+    pc->state   = PG_ST_CLOSED;
+    pc->conn_id = -1;
 }
 
 void pg_conn_set_timeouts(int fd)

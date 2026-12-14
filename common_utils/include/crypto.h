@@ -16,7 +16,6 @@
 
 #define SHA256_DIGEST_LEN  32   /* matches USER_PASSWORD_HASH_LEN */
 #define SALT_LEN           16   /* matches USER_PASSWORD_SALT_LEN */
-#define MYDB_NONCE_LEN     32   /* server auth challenge nonce */
 
 /* Compute SHA-256 over `len` bytes at `msg` and write the 32-byte
  * digest to `out`. Implementation follows FIPS-180-4 verbatim. */

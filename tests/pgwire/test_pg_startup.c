@@ -181,7 +181,7 @@ static void test_classify(void)
 static int sv[2];
 
 /* Every login is refused, so no engine is needed here. */
-static const PgConfig cfg = { .port = 0, .auth_local = PG_AUTH_REJECT,
+static const PgConfig cfg = { .auth_local = PG_AUTH_REJECT,
                               .auth_host = PG_AUTH_REJECT };
 
 static void send_packet(const Pkt *p)
@@ -213,11 +213,11 @@ static void test_service(void)
     signal(SIGPIPE, SIG_IGN);
     uint8_t out[512];
     Pkt p;
-    PgConn *pc;
+    PgConn  conn, *pc = &conn;
 
     /* SSL, then GSS, then Startup: 'N' 'N', then the connection goes on. */
     socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
-    pc = pg_conn_create(&cfg, 1);
+    pg_conn_init(pc, &cfg, 1);
     p = simple(NEGOTIATE_SSL_CODE);
     send_packet(&p);
     CHECK(pg_conn_service(pc, sv[0], NULL) == 0, "SSLRequest keeps the connection");
@@ -235,11 +235,11 @@ static void test_service(void)
           "answered with FATAL 28000");
     CHECK(strcmp(pc->user, "ahmad") == 0 && strcmp(pc->database, "shop") == 0 &&
           pc->proto_version == PG_PROTOCOL(3, 0), "startup fields stored");
-    pg_conn_free(pc); close(sv[0]); close(sv[1]);
+    pg_conn_release(pc); close(sv[0]); close(sv[1]);
 
     /* The server never reads past the SSLRequest. */
     socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
-    pc = pg_conn_create(&cfg, 1);
+    pg_conn_init(pc, &cfg, 1);
     p = simple(NEGOTIATE_SSL_CODE);
     send_packet(&p);
     if (write(sv[1], "zz", 2) != 2) perror("write");
@@ -247,11 +247,11 @@ static void test_service(void)
     char left[4];
     CHECK(recv(sv[0], left, sizeof(left), MSG_DONTWAIT) == 2,
           "bytes after the SSLRequest are left unread");
-    pg_conn_free(pc); close(sv[0]); close(sv[1]);
+    pg_conn_release(pc); close(sv[0]); close(sv[1]);
 
     /* Protocol 3.2: NegotiateProtocolVersion first, with the exact bytes. */
     socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
-    pc = pg_conn_create(&cfg, 1);
+    pg_conn_init(pc, &cfg, 1);
     p = startup(PG_PROTOCOL(3, 2)); kv(&p, "user", "u"); finish(&p);
     send_packet(&p);
     pg_conn_service(pc, sv[0], NULL);
@@ -259,10 +259,10 @@ static void test_service(void)
     static const uint8_t v[] = { 'v', 0, 0, 0, 12, 0, 0, 0, 0, 0, 0, 0, 0 };
     CHECK(n > sizeof(v) && memcmp(out, v, sizeof(v)) == 0 &&
           out[sizeof(v)] == 'E', "3.2 gets 'v' (minor 0, no options), then E");
-    pg_conn_free(pc); close(sv[0]); close(sv[1]);
+    pg_conn_release(pc); close(sv[0]); close(sv[1]);
 
     socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
-    pc = pg_conn_create(&cfg, 1);
+    pg_conn_init(pc, &cfg, 1);
     p = startup(PG_PROTOCOL(3, 0)); kv(&p, "user", "u");
     kv(&p, "_pq_.foo", "1"); finish(&p);
     send_packet(&p);
@@ -271,7 +271,7 @@ static void test_service(void)
     static const char vopt[] = "v\0\0\0\x15\0\0\0\0\0\0\0\x01_pq_.foo";
     CHECK(n > sizeof(vopt) && memcmp(out, vopt, sizeof(vopt)) == 0,
           "_pq_ option named in 'v'");
-    pg_conn_free(pc); close(sv[0]); close(sv[1]);
+    pg_conn_release(pc); close(sv[0]); close(sv[1]);
 
     /* Packets that are closed without a word. */
     static const struct { const char *what; uint32_t len; } silent[] = {
@@ -281,44 +281,44 @@ static void test_service(void)
     for (size_t i = 0; i < sizeof(silent) / sizeof(silent[0]); i++) {
         char msg[64];
         socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
-        pc = pg_conn_create(&cfg, 1);
+        pg_conn_init(pc, &cfg, 1);
         uint8_t len[4];
         for (int k = 0; k < 4; k++) len[k] = (uint8_t)(silent[i].len >> (24 - 8 * k));
         if (write(sv[1], len, 4) != 4) perror("write");
         snprintf(msg, sizeof(msg), "%s: closed, nothing sent", silent[i].what);
         CHECK(pg_conn_service(pc, sv[0], NULL) == -1 && received(out, sizeof(out)) == 0,
               msg);
-        pg_conn_free(pc); close(sv[0]); close(sv[1]);
+        pg_conn_release(pc); close(sv[0]); close(sv[1]);
     }
 
     /* CancelRequest: closed, nothing sent. */
     socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
-    pc = pg_conn_create(&cfg, 1);
+    pg_conn_init(pc, &cfg, 1);
     p = simple(CANCEL_REQUEST_CODE); put32(&p, 7); put32(&p, 9);
     send_packet(&p);
     CHECK(pg_conn_service(pc, sv[0], NULL) == -1 && received(out, sizeof(out)) == 0,
           "CancelRequest: closed, nothing sent");
-    pg_conn_free(pc); close(sv[0]); close(sv[1]);
+    pg_conn_release(pc); close(sv[0]); close(sv[1]);
 
     /* Half a packet, then EOF. */
     socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
-    pc = pg_conn_create(&cfg, 1);
+    pg_conn_init(pc, &cfg, 1);
     uint8_t half[] = { 0, 0, 0, 40, 0, 3 };
     if (write(sv[1], half, sizeof(half)) != (ssize_t)sizeof(half)) perror("write");
     shutdown(sv[1], SHUT_WR);
     CHECK(pg_conn_service(pc, sv[0], NULL) == -1, "EOF in the middle of a packet");
-    pg_conn_free(pc); close(sv[0]); close(sv[1]);
+    pg_conn_release(pc); close(sv[0]); close(sv[1]);
 
     /* Protocol 2.0: FATAL 0A000. */
     socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
-    pc = pg_conn_create(&cfg, 1);
+    pg_conn_init(pc, &cfg, 1);
     p = startup(PG_PROTOCOL(2, 0)); kv(&p, "user", "u"); finish(&p);
     send_packet(&p);
     pg_conn_service(pc, sv[0], NULL);
     n = received(out, sizeof(out));
     CHECK(is_fatal(out, n, "0A000", "unsupported frontend protocol 2.0"),
           "protocol 2.0: FATAL 0A000");
-    pg_conn_free(pc); close(sv[0]); close(sv[1]);
+    pg_conn_release(pc); close(sv[0]); close(sv[1]);
 }
 
 int main(void)
