@@ -256,9 +256,10 @@ static void test_commit_flushes_to_disk(void)
     trx_begin(&tm);
 
     /* write a marker into page 1 through the buffer pool */
-    uint8_t *page = bp_fetch_page(&bp, TABLE_A, 1);
+    int fi_page;
+    uint8_t *page = bp_fetch_page(&bp, TABLE_A, 1, BP_LATCH_X, BP_FETCH_READ, &fi_page);
     memcpy(page + MARK_OFF, "COMMITTED", 9);
-    bp_unpin_page(&bp, TABLE_A, 1, /*dirty=*/1);
+    bp_release_page(&bp, fi_page, BP_LATCH_X, /*dirty=*/1);
 
     trx_commit(&tm);
 
@@ -292,9 +293,10 @@ static void test_rollback_discards_dirty(void)
     trx_begin(&tm);
 
     /* overwrite through the buffer pool (in-memory only so far) */
-    uint8_t *page = bp_fetch_page(&bp, TABLE_A, 1);
+    int fi_page;
+    uint8_t *page = bp_fetch_page(&bp, TABLE_A, 1, BP_LATCH_X, BP_FETCH_READ, &fi_page);
     memcpy(page + MARK_OFF, "MODIFIED", 8);
-    bp_unpin_page(&bp, TABLE_A, 1, /*dirty=*/1);
+    bp_release_page(&bp, fi_page, BP_LATCH_X, /*dirty=*/1);
 
     trx_rollback(&tm);
 
@@ -305,10 +307,10 @@ static void test_rollback_discards_dirty(void)
 
     /* fetching the page again from buffer pool should reload "ORIGINAL" */
     trx_begin(&tm);
-    page = bp_fetch_page(&bp, TABLE_A, 1);
+    page = bp_fetch_page(&bp, TABLE_A, 1, BP_LATCH_S, BP_FETCH_READ, &fi_page);
     CHECK(memcmp(page + MARK_OFF, "ORIGINAL", 8) == 0,
           "buffer pool reloads original after rollback");
-    bp_unpin_page(&bp, TABLE_A, 1, 0);
+    bp_release_page(&bp, fi_page, BP_LATCH_S, 0);
     trx_commit(&tm);
 
     teardown();
@@ -322,12 +324,14 @@ static void test_commit_multiple_tables(void)
 
     trx_begin(&tm);
 
-    uint8_t *pa = bp_fetch_page(&bp, TABLE_A, 1);
-    uint8_t *pb = bp_fetch_page(&bp, TABLE_B, 1);
+    int fi_pa;
+    uint8_t *pa = bp_fetch_page(&bp, TABLE_A, 1, BP_LATCH_X, BP_FETCH_READ, &fi_pa);
+    int fi_pb;
+    uint8_t *pb = bp_fetch_page(&bp, TABLE_B, 1, BP_LATCH_X, BP_FETCH_READ, &fi_pb);
     memcpy(pa + MARK_OFF, "TABLE_A", 7);
     memcpy(pb + MARK_OFF, "TABLE_B", 7);
-    bp_unpin_page(&bp, TABLE_A, 1, 1);
-    bp_unpin_page(&bp, TABLE_B, 1, 1);
+    bp_release_page(&bp, fi_pa, BP_LATCH_X, 1);
+    bp_release_page(&bp, fi_pb, BP_LATCH_X, 1);
 
     int rc = trx_commit(&tm);
     CHECK(rc == MYDB_OK, "commit with two tables OK");
@@ -361,12 +365,14 @@ static void test_rollback_multiple_tables(void)
 
     trx_begin(&tm);
 
-    uint8_t *pa = bp_fetch_page(&bp, TABLE_A, 1);
-    uint8_t *pb = bp_fetch_page(&bp, TABLE_B, 1);
+    int fi_pa;
+    uint8_t *pa = bp_fetch_page(&bp, TABLE_A, 1, BP_LATCH_X, BP_FETCH_READ, &fi_pa);
+    int fi_pb;
+    uint8_t *pb = bp_fetch_page(&bp, TABLE_B, 1, BP_LATCH_X, BP_FETCH_READ, &fi_pb);
     memcpy(pa + MARK_OFF, "MOD_A", 5);
     memcpy(pb + MARK_OFF, "MOD_B", 5);
-    bp_unpin_page(&bp, TABLE_A, 1, 1);
-    bp_unpin_page(&bp, TABLE_B, 1, 1);
+    bp_release_page(&bp, fi_pa, BP_LATCH_X, 1);
+    bp_release_page(&bp, fi_pb, BP_LATCH_X, 1);
 
     int rc = trx_rollback(&tm);
     CHECK(rc == MYDB_OK, "rollback with two tables OK");
@@ -389,16 +395,17 @@ static void test_sequential_transactions(void)
 
     /* txn 1: write and commit */
     trx_begin(&tm);
-    uint8_t *p = bp_fetch_page(&bp, TABLE_A, 1);
+    int fi_p;
+    uint8_t *p = bp_fetch_page(&bp, TABLE_A, 1, BP_LATCH_X, BP_FETCH_READ, &fi_p);
     memcpy(p + MARK_OFF, "TXN1", 4);
-    bp_unpin_page(&bp, TABLE_A, 1, 1);
+    bp_release_page(&bp, fi_p, BP_LATCH_X, 1);
     trx_commit(&tm);
 
     /* txn 2: write and commit */
     trx_begin(&tm);
-    p = bp_fetch_page(&bp, TABLE_A, 1);
+    p = bp_fetch_page(&bp, TABLE_A, 1, BP_LATCH_X, BP_FETCH_READ, &fi_p);
     memcpy(p + MARK_OFF, "TXN2", 4);
-    bp_unpin_page(&bp, TABLE_A, 1, 1);
+    bp_release_page(&bp, fi_p, BP_LATCH_X, 1);
     trx_commit(&tm);
 
     uint8_t buf[PAGE_SIZE];

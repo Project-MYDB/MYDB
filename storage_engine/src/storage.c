@@ -591,18 +591,25 @@ int storage_create_table(StorageEngine *se, RelationDef *rel)
     /* The clustered root, then one root per UNIQUE index, each an empty
      * leaf, left dirty for the commit to write. */
     uint32_t pno;
-    uint8_t *page = bp_alloc_page(&se->bp, ot->id, &pno);
+    int fi_page;
+    uint8_t *page = NULL;
+    if (bp_alloc_page(&se->bp, ot->id, &pno) == MYDB_OK)
+        page = bp_fetch_page(&se->bp, ot->id, pno, BP_LATCH_X,
+                              BP_FETCH_NEW, &fi_page);
     if (!page) goto fail;
     page_init(page, pno, PAGE_TYPE_DATA);
-    bp_unpin_page(&se->bp, ot->id, pno, 1);
+    bp_release_page(&se->bp, fi_page, BP_LATCH_X, 1);
     rel->root_page_no          = pno;
     ot->clustered.root_page_no = pno;
 
     for (int i = 0; i < rel->num_secondary_indexes; i++) {
-        page = bp_alloc_page(&se->bp, ot->id, &pno);
+        page = NULL;
+        if (bp_alloc_page(&se->bp, ot->id, &pno) == MYDB_OK)
+            page = bp_fetch_page(&se->bp, ot->id, pno, BP_LATCH_X,
+                                  BP_FETCH_NEW, &fi_page);
         if (!page) goto fail;
         page_init(page, pno, PAGE_TYPE_INDEX);
-        bp_unpin_page(&se->bp, ot->id, pno, 1);
+        bp_release_page(&se->bp, fi_page, BP_LATCH_X, 1);
         rel->secondary_root_page_no[i] = pno;
         ot->secondary[i].root_page_no  = pno;
     }
@@ -686,10 +693,14 @@ int storage_add_index(StorageEngine *se, RelationDef *rel, int col_idx)
      * buffer pool, like the roots storage_create_table makes) */
     uint32_t sec_pno;
     int rc;
-    uint8_t *sp = bp_alloc_page(&se->bp, ot->id, &sec_pno);
+    int fi_sp;
+    uint8_t *sp = NULL;
+    if (bp_alloc_page(&se->bp, ot->id, &sec_pno) == MYDB_OK)
+        sp = bp_fetch_page(&se->bp, ot->id, sec_pno, BP_LATCH_X,
+                            BP_FETCH_NEW, &fi_sp);
     if (!sp) return MYDB_ERR;
     page_init(sp, sec_pno, PAGE_TYPE_INDEX);
-    bp_unpin_page(&se->bp, ot->id, sec_pno, 1);
+    bp_release_page(&se->bp, fi_sp, BP_LATCH_X, 1);
 
     /* The slot the new index will take; rel is not changed until the
      * backfill succeeded (see the end). */
@@ -757,19 +768,20 @@ int storage_add_index(StorageEngine *se, RelationDef *rel, int col_idx)
 static int read_record_by_rid(StorageEngine *se, OpenTable *ot, RID rid,
                                uint8_t *rec_out, uint16_t *len_out)
 {
-    uint8_t *page = bp_fetch_page(&se->bp, ot->id, rid.page_no);
+    int fi_page;
+    uint8_t *page = bp_fetch_page(&se->bp, ot->id, rid.page_no, BP_LATCH_S, BP_FETCH_READ, &fi_page);
     if (!page) return MYDB_ERR;
 
     uint16_t data_off, data_sz;
     int rc = page_get_record(page, rid.slot_no, &data_off, &data_sz);
     if (rc != MYDB_OK) {
-        bp_unpin_page(&se->bp, ot->id, rid.page_no, 0);
+        bp_release_page(&se->bp, fi_page, BP_LATCH_S, 0);
         return rc;
     }
 
     memcpy(rec_out, page + data_off, data_sz);
     *len_out = data_sz;
-    bp_unpin_page(&se->bp, ot->id, rid.page_no, 0);
+    bp_release_page(&se->bp, fi_page, BP_LATCH_S, 0);
     return MYDB_OK;
 }
 
@@ -887,11 +899,13 @@ int storage_delete(StorageEngine *se, RelationDef *rel, Value *pk, RID rid)
      * the clustered tree, so a leaf slot holding it is this row. */
     RID      pos  = rid;
     uint8_t *page = NULL;
+    int      fi_page = -1;   /* page's frame, for bp_release_page */
     uint16_t data_off, data_sz;
 
     if (rid.page_no != INVALID_PAGE && rid.page_no != 0 &&
         rid.page_no < table_file(se, ot->id)->num_pages) {
-        page = bp_fetch_page(&se->bp, ot->id, rid.page_no);
+        /* X: if the hint holds, this is the page step 4 deletes from */
+        page = bp_fetch_page(&se->bp, ot->id, rid.page_no, BP_LATCH_X, BP_FETCH_READ, &fi_page);
         int still_here = 0;
         if (page) {
             PageHeader hdr;
@@ -904,7 +918,7 @@ int storage_delete(StorageEngine *se, RelationDef *rel, Value *pk, RID rid)
                 still_here = (value_compare(&pk_at_rid, pk) == 0);
             }
             if (!still_here) {
-                bp_unpin_page(&se->bp, ot->id, rid.page_no, 0);
+                bp_release_page(&se->bp, fi_page, BP_LATCH_X, 0);
                 page = NULL;
             }
         }
@@ -917,10 +931,10 @@ int storage_delete(StorageEngine *se, RelationDef *rel, Value *pk, RID rid)
         pos.page_no = res.page_no;
         pos.slot_no = res.slot_no;
 
-        page = bp_fetch_page(&se->bp, ot->id, pos.page_no);
+        page = bp_fetch_page(&se->bp, ot->id, pos.page_no, BP_LATCH_X, BP_FETCH_READ, &fi_page);
         if (!page) return MYDB_ERR;
         if (page_get_record(page, pos.slot_no, &data_off, &data_sz) != MYDB_OK) {
-            bp_unpin_page(&se->bp, ot->id, pos.page_no, 0);
+            bp_release_page(&se->bp, fi_page, BP_LATCH_X, 0);
             return MYDB_ERR;
         }
     }
@@ -951,7 +965,7 @@ int storage_delete(StorageEngine *se, RelationDef *rel, Value *pk, RID rid)
     int del_rc = page_delete_record(page, pos.slot_no);
     assert(del_rc == MYDB_OK);
     (void)del_rc;
-    bp_unpin_page(&se->bp, ot->id, pos.page_no, 1);
+    bp_release_page(&se->bp, fi_page, BP_LATCH_X, 1);
 
     return rc;
 }
@@ -1091,12 +1105,13 @@ Row *storage_get_by_index(StorageEngine *se, RelationDef *rel,
     if (btree_search(&ot->secondary[sec_idx], key, &sec_res) != MYDB_OK) return NULL;
     if (!sec_res.found) return NULL;
 
-    uint8_t *sec_page = bp_fetch_page(&se->bp, ot->id, sec_res.page_no);
+    int fi_sec_page;
+    uint8_t *sec_page = bp_fetch_page(&se->bp, ot->id, sec_res.page_no, BP_LATCH_S, BP_FETCH_READ, &fi_sec_page);
     if (!sec_page) return NULL;
 
     uint16_t doff, dsz;
     if (page_get_record(sec_page, sec_res.slot_no, &doff, &dsz) != MYDB_OK) {
-        bp_unpin_page(&se->bp, ot->id, sec_res.page_no, 0);
+        bp_release_page(&se->bp, fi_sec_page, BP_LATCH_S, 0);
         return NULL;
     }
 
@@ -1104,7 +1119,7 @@ Row *storage_get_by_index(StorageEngine *se, RelationDef *rel,
     Value pk;
     secondary_record_get_pk(sec_page + doff, rel->columns[col_idx].type,
                             rel->columns[rel->pk_col_idx].type, &pk);
-    bp_unpin_page(&se->bp, ot->id, sec_res.page_no, 0);
+    bp_release_page(&se->bp, fi_sec_page, BP_LATCH_S, 0);
 
     /* Step 2: fetch the full row from the clustered tree by its PK. The
      * returned row's rid is where the row is now, so a following
@@ -1167,18 +1182,19 @@ Row *storage_get_by_pk(StorageEngine *se, RelationDef *rel, Value *pk)
     if (btree_search(&ot->clustered, pk, &res) != MYDB_OK) return NULL;
     if (!res.found) return NULL;
 
-    uint8_t *page = bp_fetch_page(&se->bp, ot->id, res.page_no);
+    int fi_page;
+    uint8_t *page = bp_fetch_page(&se->bp, ot->id, res.page_no, BP_LATCH_S, BP_FETCH_READ, &fi_page);
     if (!page) return NULL;
 
     uint16_t data_off, data_sz;
     if (page_get_record(page, res.slot_no, &data_off, &data_sz) != MYDB_OK) {
-        bp_unpin_page(&se->bp, ot->id, res.page_no, 0);
+        bp_release_page(&se->bp, fi_page, BP_LATCH_S, 0);
         return NULL;
     }
 
     uint8_t rec[PAGE_SIZE];
     memcpy(rec, page + data_off, data_sz);
-    bp_unpin_page(&se->bp, ot->id, res.page_no, 0);
+    bp_release_page(&se->bp, fi_page, BP_LATCH_S, 0);
 
     uint16_t klen = ((uint16_t)rec[0] << 8) | rec[1];
     uint16_t voff = 2 + klen + 2;

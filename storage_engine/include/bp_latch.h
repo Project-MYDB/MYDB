@@ -23,11 +23,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-typedef enum {
-    BP_LATCH_S,    /* shared: many readers                          */
-    BP_LATCH_SX,   /* shared-exclusive: readers ok, no other SX / X */
-    BP_LATCH_X     /* exclusive: nobody else                        */
-} BPLatchMode;
+#include "bp_latch_mode.h"   /* BPLatchMode: S, SX, X */
 
 typedef struct {
     _Atomic uint32_t writer;    /* futex mutex for SX / X: 0 free, 1 held, 2 held + waiters */

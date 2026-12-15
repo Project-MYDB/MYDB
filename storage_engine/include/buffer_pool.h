@@ -4,6 +4,7 @@
 #include <assert.h>    /* static_assert, same spelling in C11 and C++ */
 #include <stdalign.h>  /* alignas, same spelling in C11 and C++ */
 
+#include "bp_latch_mode.h"   /* BPLatchMode, C++ safe */
 #include "common.h"
 #include "disk_manager.h"
 #include "mydb_lru_list.h"
@@ -16,12 +17,18 @@
  * B+ Tree go through here. Pages are cached in frames.
  *
  * Usage pattern:
- *   uint8_t *page = bp_fetch_page(bp, table_id, page_no);
- *   // ... read or modify page ...
- *   bp_unpin_page(bp, table_id, page_no, dirty_flag);
+ *   int fi;
+ *   uint8_t *page = bp_fetch_page(bp, table_id, page_no, BP_LATCH_S,
+ *                                 BP_FETCH_READ, &fi);
+ *   // ... read the page (BP_LATCH_X to modify it) ...
+ *   bp_release_page(bp, fi, BP_LATCH_S, dirty_flag);
  *
  * A page stays in a frame until evicted. It cannot be evicted while it
- * is pinned (pin count in the frame's state word, bp_frame.h). Always unpin after you are done with a page.
+ * is pinned (pin count in the frame's state word, bp_frame.h). Fetch
+ * pins the page and latches it; always release it after you are done
+ * with a page, in the same mode. Release works on the frame number fetch
+ * gave back, so it needs no hash lookup: a pinned frame cannot change
+ * page, so the frame number stays right until the release.
  *
  * NOTE: page_no == 0 is reserved for the FileHeader and must NOT be
  * fetched through the buffer pool. Use disk_read_header() directly.
@@ -56,6 +63,20 @@ typedef struct BPFrameKey BPFrameKey;
 /* One lock per 16 slots of the page hash (bp_hash_lock.h), defined there
  * for C only, for the same reason as BPFrameKey. */
 typedef struct BPHashLock BPHashLock;
+
+/* The spin lock around the LRU list (bp_lru_lock.h), defined there for
+ * C only, for the same reason as BPFrameKey. */
+typedef struct BPLruLock BPLruLock;
+
+/* What bp_fetch_page does on a miss: read the page from disk, or make
+ * a new page (from bp_alloc_page) in the frame without reading it. A new
+ * page's bytes on disk are only zeros, which a read would refuse as a
+ * broken page (review finding 13), and the read would be wasted anyway. */
+typedef enum {
+    BP_FETCH_READ,   /* an existing page: read it from disk on a miss    */
+    BP_FETCH_NEW     /* a page bp_alloc_page just made: zero the frame,   */
+                     /* no read, dirty; mode must be BP_LATCH_X           */
+} BPFetchKind;
 
 /* OS page size the frame bytes are aligned to (see pages[] below). */
 #define BP_PAGE_ALIGN 4096
@@ -96,6 +117,9 @@ typedef struct {
      * See mydb_lru_list.h.
      */
     MydbLruList   lru;
+    /* Held for every change of lru (a hit's move to the head, the victim
+     * search). Allocated by bp_init, freed by bp_destroy. */
+    BPLruLock    *lru_lock;
     /*
      * (table_id, page_no) -> frame, for every valid frame (T-017).
      * Holds exactly the frames with BP_FRAME_VALID set. Its slots are
@@ -115,7 +139,7 @@ typedef struct {
 /* ------------------------------------------------------------------ */
 
 /* Allocate the frame keys (all clear, each latch set up), allocate and
- * fill the LRU list, allocate the page hash and its bucket locks, and keep `files` (the
+ * fill the LRU list and its lock, allocate the page hash and its bucket locks, and keep `files` (the
  * owner's table_id -> DiskManager* table, see "Files" above; it must
  * outlive the pool). The page bytes are not
  * zeroed: a frame is only read after a load fills it. Returns MYDB_ERR
@@ -124,29 +148,46 @@ typedef struct {
  * the old keys, list, hash and locks leak. */
 int bp_init(BufferPool *bp, const MydbHashTable *files);
 
-/* Free the frame keys, the LRU list, the page hash and its bucket locks.
+/* Free the frame keys, the LRU list and its lock, the page hash and its bucket locks.
  * Does not flush: the caller flushes first if dirty pages should be
  * kept. Safe to call twice. */
 void bp_destroy(BufferPool *bp);
 
 /*
- * Fetch a page. On hit: adds a pin, moves to MRU, returns
- * pointer to frame data. On miss: evicts the LRU unpinned frame (flushing
- * it first if dirty), loads the page from disk, verifies its checksum,
- * pins it.
+ * Fetch a page, pinned and latched in `mode` (S to read, X to change).
+ * Sets *frame_id to its frame, for bp_release_page. `kind` is
+ * BP_FETCH_READ for an existing page, BP_FETCH_NEW for a page
+ * bp_alloc_page just made (see BPFetchKind). This is the only way a page
+ * gets into a frame.
+ *
+ * On hit (BP_LATCH_IMPLEMENTATION.pdf, section 14): finds the frame with
+ * the page's bucket locks held in S and pins it before letting them go,
+ * so the frame cannot be given to another page in between; moves it to
+ * MRU under lru_lock; then latches it. On miss: evicts the LRU unpinned
+ * frame (flushing it first if dirty), loads the page from disk, verifies
+ * its checksum, pins and latches it. The miss path is not yet safe with
+ * several threads (that is the next step, section 15).
  *
  * Returns NULL if page_no==0 (use disk_read_header directly), if the
  * table has no file in `files`, if all frames are pinned and no victim
  * can be found, or if the read or the checksum fails (a page of zeros
- * fails it too).
+ * fails it too). Nothing is held then.
+ *
+ * Never fetch a page this thread already holds: a second latch on the
+ * same page can wait for itself (bp_latch.h).
  */
-uint8_t *bp_fetch_page(BufferPool *bp, int table_id, uint32_t page_no);
+uint8_t *bp_fetch_page(BufferPool *bp, int table_id, uint32_t page_no,
+                       BPLatchMode mode, BPFetchKind kind, int *frame_id);
 
 /*
- * Unpin a page after use. If dirty=1 the frame is marked dirty and
- * will be written to disk on eviction (or explicit flush).
+ * Release a page from bp_fetch_page or bp_alloc_page: frame_id is the
+ * frame they gave back, mode the mode it was latched in. If dirty=1 the
+ * frame is marked dirty first and will be written to disk on eviction
+ * (or explicit flush). Then unlatches, then unpins (unlatch always comes
+ * before the last unpin). Returns MYDB_ERR if frame_id is out of range
+ * or the frame has no pin.
  */
-int bp_unpin_page(BufferPool *bp, int table_id, uint32_t page_no, int dirty);
+int bp_release_page(BufferPool *bp, int frame_id, BPLatchMode mode, int dirty);
 
 /*
  * Flush a single dirty page to disk immediately.
@@ -164,12 +205,15 @@ int bp_flush_table(BufferPool *bp, int table_id);
 int bp_flush_dirty_all(BufferPool *bp);
 
 /*
- * Allocate a new page on disk, make it in a frame (zeroed, dirty, not
- * read from disk), pin it, and return a pointer to the frame data. Sets
- * *page_no to the new page number. The caller runs page_init on it.
- * The table's file is found in `files`; NULL if it is not there.
+ * Allocate a new page on disk: extend the table's file by one page and
+ * set *page_no to its number. Only file space; the page is not put in a
+ * frame. The caller then gets it with
+ *   bp_fetch_page(bp, table_id, *page_no, BP_LATCH_X, BP_FETCH_NEW, &fi)
+ * (zeroed, dirty, latched X, not read) and runs page_init on it.
+ * The table's file is found in `files`. Returns MYDB_ERR if it is not
+ * there or the file cannot be extended; *page_no is INVALID_PAGE then.
  */
-uint8_t *bp_alloc_page(BufferPool *bp, int table_id, uint32_t *page_no);
+int bp_alloc_page(BufferPool *bp, int table_id, uint32_t *page_no);
 
 /*
  * Evict all pages for table_id from the pool (used during DROP TABLE
