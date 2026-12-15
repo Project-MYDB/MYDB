@@ -43,7 +43,7 @@
 /*
  * One cache frame is split over two arrays: frame i is keys[i] and
  * pages[i] (a third, dm[i], is gone: see "Files" above).
- * find_frame() and lru_find_victim() read only the
+ * find_frame() and lru_claim_victim() read only the
  * keys, so a lookup walks a small packed array instead of jumping 16 KB
  * from one frame to the next (T-015). find_frame() now asks the page
  * hash (bp->page_hash) instead of walking the keys (T-017).
@@ -163,10 +163,13 @@ void bp_destroy(BufferPool *bp);
  * On hit (BP_LATCH_IMPLEMENTATION.pdf, section 14): finds the frame with
  * the page's bucket locks held in S and pins it before letting them go,
  * so the frame cannot be given to another page in between; moves it to
- * MRU under lru_lock; then latches it. On miss: evicts the LRU unpinned
- * frame (flushing it first if dirty), loads the page from disk, verifies
- * its checksum, pins and latches it. The miss path is not yet safe with
- * several threads (that is the next step, section 15).
+ * MRU under lru_lock; then latches it. On miss (section 15): claims the
+ * LRU unpinned frame (writing it out first if dirty), puts the page in
+ * the hash before reading it, then reads it under the frame's X latch and
+ * verifies its checksum, so two threads missing on the same page load it
+ * once. A failed read keeps the page in the hash, not yet readable; the
+ * next fetch of it reads it again. Writing a dirty victim is not yet safe
+ * with several threads (step 6, section 16).
  *
  * Returns NULL if page_no==0 (use disk_read_header directly), if the
  * table has no file in `files`, if all frames are pinned and no victim

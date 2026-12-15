@@ -14,19 +14,48 @@
 /*  to MRU is a few writes instead of a walk and a shift of the whole */
 /*  array (T-017).                                                    */
 /* ------------------------------------------------------------------ */
-
 /*
- * Find a victim frame for eviction: scan from the LRU end toward MRU,
- * return the first frame with no pin. Returns -1 if all pinned.
- * The caller holds lru_lock.
+ * Choose a victim frame for a miss and pin it (BP_LATCH_IMPLEMENTATION.pdf,
+ * section 15, step 2). Scan from the LRU end toward MRU, skipping frames
+ * that are pinned or have IO_PROGRESS set. The first clean frame (an
+ * empty frame counts as clean) is taken; if there is none, the first
+ * dirty one seen. "pin is 0" and taking the pin are one CAS on the state
+ * word, so a hit cannot pin the frame between the check and the claim:
+ * if it does, the CAS fails and the frame is skipped. The victim is moved
+ * to the head while lru_lock is held, so a miss takes that lock once; if
+ * the victim is given up later it just sits at the head for a while.
+ * Returns the frame, pinned once by us, or -1 if every frame is in use.
  */
-static int lru_find_victim(BufferPool *bp)
+static int lru_claim_victim(BufferPool *bp)
 {
+    int victim = -1, dirty_seen = -1;
+    bp_lru_lock(bp->lru_lock);
     for (int fi = bp->lru.tail; fi != MYDB_LRU_LIST_NONE; fi = bp->lru.prev[fi]) {
-        if (!bp_frame_has(&bp->keys[fi], BP_FRAME_VALID)) return fi;  /* empty frame */
-        if (bp_frame_get_pin_count(&bp->keys[fi]) == 0) return fi;            /* unpinned */
+        BPFrameKey *k = &bp->keys[fi];
+        uint64_t st = atomic_load_explicit(&k->state, memory_order_acquire);
+        if ((st & BP_FRAME_PIN_MASK) || (st & BP_FRAME_IO_PROGRESS)) continue;
+        if (st & BP_FRAME_DIRTY) {              /* costs a write: keep looking */
+            if (dirty_seen < 0) dirty_seen = fi;
+            continue;
+        }
+        if (atomic_compare_exchange_strong_explicit(&k->state, &st, st + BP_FRAME_PIN_ONE,
+                                                    memory_order_acquire, memory_order_relaxed)) {
+            victim = fi;
+            break;
+        }
     }
-    return -1; /* all frames are pinned */
+    if (victim < 0 && dirty_seen >= 0) {        /* no clean frame: the dirty one */
+        BPFrameKey *k = &bp->keys[dirty_seen];
+        uint64_t st = atomic_load_explicit(&k->state, memory_order_acquire);
+        if (!(st & BP_FRAME_PIN_MASK) && !(st & BP_FRAME_IO_PROGRESS) &&
+            atomic_compare_exchange_strong_explicit(&k->state, &st, st + BP_FRAME_PIN_ONE,
+                                                    memory_order_acquire, memory_order_relaxed))
+            victim = dirty_seen;
+    }
+    if (victim >= 0)
+        mydb_lru_list_move_to_front(&bp->lru, victim);
+    bp_lru_unlock(bp->lru_lock);
+    return victim;
 }
 
 /* ------------------------------------------------------------------ */
@@ -70,39 +99,10 @@ static void lru_touch(BufferPool *bp, int fi)
     bp_lru_unlock(bp->lru_lock);
 }
 
-/* Drop a pin taken by find_and_pin or bp_set_frame_page. */
+/* Drop a pin taken by find_and_pin or lru_claim_victim. */
 static void unpin_frame(BPFrameKey *k)
 {
     atomic_fetch_sub_explicit(&k->state, BP_FRAME_PIN_ONE, memory_order_release);
-}
-
-/*
- * Latch pinned frame fi in `mode`. Getting the latch also means any read
- * of the page into the frame is over: the reading thread holds X for the
- * whole read (section 15). If the bytes are still not valid, that read
- * failed: unlatch, unpin and return -1 (a retry of the read comes with
- * the miss path, section 15). Returns 0 with the frame latched.
- */
-static int latch_frame(BufferPool *bp, int fi, BPLatchMode mode)
-{
-    BPFrameKey *k = &bp->keys[fi];
-    bp_latch_lock(&k->latch, mode);
-    if (!bp_frame_has(k, BP_FRAME_BYTES_VALID)) {
-        bp_latch_unlock(&k->latch, mode);
-        unpin_frame(k);
-        return -1;
-    }
-    return 0;
-}
-
-/* Add or remove (table_id, page_no) in the page hash, with the buckets
- * its walk passes held in X. */
-static void hash_add(BufferPool *bp, int table_id, uint32_t page_no, int fi)
-{
-    BPHashWalk w;
-    bp_hash_walk_lock(&bp->page_hash, bp->hash_locks, table_id, page_no, true, &w);
-    mydb_hash_table_add_frame(&bp->page_hash, table_id, page_no, fi);
-    bp_hash_walk_unlock(bp->hash_locks, &w);
 }
 
 static void hash_remove(BufferPool *bp, int table_id, uint32_t page_no)
@@ -151,7 +151,9 @@ static void bp_mark_clean(BPFrameKey *k)
  * never reset while the pool lives, because another thread may be using
  * it (bp_latch.h), so the key is not memset any more. The page bytes are
  * not touched; a later load overwrites them. The frame keeps its place in
- * the LRU list; lru_find_victim() takes such frames first.
+ * the LRU list; lru_claim_victim() takes such frames like any clean one.
+ * Used by bp_evict_table; a miss leaves its victim's old page with
+ * leave_old_page instead.
  */
 static void bp_clear_frame(BufferPool *bp, int fi)
 {
@@ -165,60 +167,184 @@ static void bp_clear_frame(BufferPool *bp, int fi)
 }
 
 /*
- * Take a frame for a new page: the LRU unpinned frame, written out
- * first if it is dirty, then cleared. Returns -1 if every frame is
- * pinned or the dirty victim could not be written (it is then left as
- * it was). Used by bp_fetch_page on a miss, for a read or a new page.
+ * Put page (table_id, page_no) into frame fi's bytes: read it from its
+ * file and verify its checksum, or for a new page zero the frame. The
+ * caller holds the frame's pin and its X latch. Returns MYDB_OK, or
+ * MYDB_ERR if the file is missing or the read or the checksum fails.
  */
-static int bp_acquire_frame(BufferPool *bp)
+static int fill_frame(BufferPool *bp, int fi, int table_id, uint32_t page_no,
+                      BPFetchKind kind)
 {
-    /* lru_lock only for the list walk, never across the victim's write */
-    bp_lru_lock(bp->lru_lock);
-    int victim = lru_find_victim(bp);
-    bp_lru_unlock(bp->lru_lock);
-    if (victim < 0) return -1; /* all frames pinned */
-
-    /*
-     * Flush the victim's page to disk if it was modified.
-     * Use the victim's own file, found by the victim's table_id — the
-     * caller's table is possibly a different one, and its file would get
-     * the victim's bytes.
-     */
-    BPFrameKey *k = &bp->keys[victim];
-    if (bp_frame_has(k, BP_FRAME_VALID | BP_FRAME_DIRTY)) {
-        if (write_frame(bp, victim) != MYDB_OK)
-            return -1;
+    if (kind == BP_FETCH_NEW) {
+        /*
+         * Make the page in the pool, without reading back the zeros
+         * bp_alloc_page wrote: a zeroed frame, dirty, so it is written
+         * with a checksum like any other page (review finding 13). The
+         * caller runs page_init (or copies a page over it). This is what
+         * WAL redo will need too: a new page is created in the pool, not
+         * read.
+         */
+        memset(bp->pages[fi], 0, PAGE_SIZE);
+        return MYDB_OK;
     }
 
+    DiskManager *dm = file_of(bp, table_id);
+    if (!dm) return MYDB_ERR;
+
+    /* Load the requested page into this frame */
+    if (disk_read_page(dm, page_no, bp->pages[fi]) != MYDB_OK)
+        return MYDB_ERR;
+
     /*
-     * Clear the frame before the caller overwrites its bytes (T-037). If
-     * the caller's read or checksum fails, the frame is left cleared, not
-     * still keyed as the victim page with other bytes in it (a later hit
-     * would return wrong bytes, a later flush would write them over the
-     * victim on disk). The caller sets the new key only after it succeeds.
+     * Verify checksum on read, for every page. A new page is made in the
+     * pool (BP_FETCH_NEW) and never read from disk before it was written
+     * with a checksum, so a page that reads as all zeros (wiped, or never
+     * written) is an error, not an empty page (review finding 13).
      */
-    bp_clear_frame(bp, victim);
-    return victim;
+    return page_verify_checksum(bp->pages[fi]);
 }
 
-/* Set frame fi to hold page (table_id, page_no): pinned once, in the page hash, at MRU. */
-static void bp_set_frame_page(BufferPool *bp, int fi, int table_id,
-                              uint32_t page_no, int dirty)
+/*
+ * Latch pinned frame fi in `mode`. Getting the latch also means any read
+ * of the page into the frame is over: the reading thread holds X for the
+ * whole read (section 15). If the bytes are still not valid, that read
+ * failed; the page was left in the hash on purpose (section 15), so this
+ * thread reads it again itself: S is let go, X taken, BYTES_VALID
+ * checked again in case another thread reread it first, and if not the
+ * page is read with IO_PROGRESS set. Returns 0 with the frame latched in
+ * `mode`; if the read fails again, unlatches, unpins and returns -1.
+ */
+static int latch_frame(BufferPool *bp, int fi, BPLatchMode mode)
 {
     BPFrameKey *k = &bp->keys[fi];
-    k->page_no  = page_no;
-    k->table_id = table_id;
-    /* the bytes are already in the frame (read, or zeroed by alloc), so
-     * VALID and BYTES_VALID go on together; splitting them comes with the
-     * miss path, where the page is put in the hash before it is read */
-    uint64_t st = BP_FRAME_VALID | BP_FRAME_BYTES_VALID | BP_FRAME_PIN_ONE;
-    if (dirty) st |= BP_FRAME_DIRTY;
-    atomic_store_explicit(&k->state, st, memory_order_release);
-    hash_add(bp, table_id, page_no, fi);
+    bp_latch_lock(&k->latch, mode);
+    if (bp_frame_has(k, BP_FRAME_BYTES_VALID)) return 0;
 
-    lru_touch(bp, fi);   /* promotes it to MRU */
+    if (mode != BP_LATCH_X) {
+        bp_latch_unlock(&k->latch, mode);
+        bp_latch_lock(&k->latch, BP_LATCH_X);
+    }
+    if (!bp_frame_has(k, BP_FRAME_BYTES_VALID)) {
+        /* our pin keeps the frame's page identity from changing */
+        atomic_fetch_or_explicit(&k->state, BP_FRAME_IO_PROGRESS, memory_order_relaxed);
+        int rc = fill_frame(bp, fi, k->table_id, k->page_no, BP_FETCH_READ);
+        if (rc == MYDB_OK)
+            atomic_fetch_or_explicit(&k->state, BP_FRAME_BYTES_VALID, memory_order_release);
+        atomic_fetch_and_explicit(&k->state, ~BP_FRAME_IO_PROGRESS, memory_order_release);
+        if (rc != MYDB_OK) {
+            bp_latch_unlock(&k->latch, BP_LATCH_X);
+            unpin_frame(k);
+            return -1;
+        }
+    }
+    if (mode != BP_LATCH_X) {
+        /* BYTES_VALID stays set now: only a victim's sole pin holder
+         * clears it (leave_old_page), and we hold a pin */
+        bp_latch_unlock(&k->latch, BP_LATCH_X);
+        bp_latch_lock(&k->latch, mode);
+    }
+    return 0;
 }
 
+/*
+ * Step 2b: if the victim holds a dirty page, write it out first, to the
+ * victim's own file, found by the victim's table_id — the caller's table
+ * is possibly a different one, and its file would get the victim's bytes.
+ * On success the frame is clean, so leave_old_page can take it.
+ *
+ * NOT YET SAFE WITH SEVERAL THREADS: the page is written without its
+ * latch, so a thread that pins and changes it meanwhile could have half
+ * a change written, or its DIRTY cleared. Step 6 (section 16) writes it
+ * under a try-S latch with IO_PROGRESS set, plus the WAL rule.
+ */
+static int write_dirty_victim(BufferPool *bp, int fi)
+{
+    BPFrameKey *k = &bp->keys[fi];
+    if (!bp_frame_has(k, BP_FRAME_VALID | BP_FRAME_DIRTY)) return MYDB_OK;
+    if (write_frame(bp, fi) != MYDB_OK) return MYDB_ERR;
+    bp_mark_clean(k);
+    return MYDB_OK;
+}
+
+/*
+ * Step A: take the victim's old page out of the hash. The victim is
+ * pinned once, by us. The old page's bucket locks are taken in X, and
+ * the victim is checked again: a hit may have found the old page and
+ * pinned it (or pinned, changed and let go of it) after lru_claim_victim.
+ * While those buckets are held in X nobody can look the old page up, so
+ * a pin count of 1 stays 1. Then the entry is removed and VALID and
+ * BYTES_VALID cleared; our pin stays, so the victim search skips the
+ * frame and, being in no hash entry, nobody else can find it.
+ * Returns 0, or -1 if the victim is in use again (nothing changed; the
+ * caller unpins it and picks another). A frame that held no page needs
+ * nothing.
+ */
+static int leave_old_page(BufferPool *bp, int fi)
+{
+    BPFrameKey *k = &bp->keys[fi];
+    if (!bp_frame_has(k, BP_FRAME_VALID)) return 0;
+
+    /* only a frame's sole pin holder changes its identity, and we hold a
+     * pin, so these cannot change under us */
+    int32_t  old_table = k->table_id;
+    uint32_t old_page  = k->page_no;
+
+    BPHashWalk w;
+    bp_hash_walk_lock(&bp->page_hash, bp->hash_locks, old_table, old_page, true, &w);
+    uint64_t st = atomic_load_explicit(&k->state, memory_order_acquire);
+    if ((st & BP_FRAME_PIN_MASK) != 1 || (st & BP_FRAME_DIRTY)) {
+        bp_hash_walk_unlock(bp->hash_locks, &w);
+        return -1;
+    }
+    mydb_hash_table_remove(&bp->page_hash, old_table, old_page);
+    atomic_fetch_and_explicit(&k->state, ~(BP_FRAME_VALID | BP_FRAME_BYTES_VALID),
+                              memory_order_release);
+    k->page_no  = 0;
+    k->table_id = 0;
+    atomic_store_explicit(&k->oldest_modification, 0, memory_order_relaxed);
+    bp_hash_walk_unlock(bp->hash_locks, &w);
+    return 0;
+}
+
+/*
+ * Step B: give the emptied victim fi to page (table_id, page_no). The new
+ * page's bucket locks are taken in X, so of two threads missing on the
+ * same page only one gets in at a time. If the page is already in the
+ * hash, the other thread got there first: its frame is pinned for us and
+ * returned, and our victim is left as it is (empty, clean, still pinned
+ * by us). Otherwise the victim's latch is taken in X with try_lock: never
+ * wait for a latch while holding bucket locks, and it always succeeds,
+ * because our pin is the only one and nobody can find the frame. Then the
+ * key is set to the new page, VALID and IO_PROGRESS set (BYTES_VALID
+ * stays 0 until the read is done), and the page added to the hash. From
+ * here on other threads find the page, pin it and wait on its latch
+ * until the read is over. Returns -1 when fi now holds the page (latched
+ * X), or the other thread's frame (pinned, not latched).
+ */
+static int take_new_page(BufferPool *bp, int fi, int table_id, uint32_t page_no)
+{
+    BPFrameKey *k = &bp->keys[fi];
+    BPHashWalk w;
+    bp_hash_walk_lock(&bp->page_hash, bp->hash_locks, table_id, page_no, true, &w);
+
+    int other = mydb_hash_table_find_frame(&bp->page_hash, table_id, page_no);
+    if (other >= 0) {
+        atomic_fetch_add_explicit(&bp->keys[other].state, BP_FRAME_PIN_ONE, memory_order_acquire);
+        bp_hash_walk_unlock(bp->hash_locks, &w);
+        return other;
+    }
+
+    bool got = bp_latch_try_lock(&k->latch, BP_LATCH_X);
+    assert(got);   /* our pin is the only one */
+    (void)got;
+    k->table_id = table_id;
+    k->page_no  = page_no;
+    atomic_fetch_or_explicit(&k->state, BP_FRAME_VALID | BP_FRAME_IO_PROGRESS,
+                             memory_order_release);
+    mydb_hash_table_add_frame(&bp->page_hash, table_id, page_no, fi);
+    bp_hash_walk_unlock(bp->hash_locks, &w);
+    return -1;
+}
 /* ------------------------------------------------------------------ */
 /*  Public API                                                        */
 /* ------------------------------------------------------------------ */
@@ -267,7 +393,7 @@ int bp_init(BufferPool *bp, const MydbHashTable *files)
 
     /*
      * Initialise LRU list back to front: head N-1, N-2, ..., tail 0.
-     * lru_find_victim() takes frames from the tail of this list, so new
+     * lru_claim_victim() takes frames from the tail of this list, so new
      * pages land in frame 0, 1, 2, ... in order. This mattered when
      * find_frame() walked from frame 0: a lookup then only walked the
      * frames in use instead of every empty frame first (T-014). find_frame()
@@ -332,47 +458,67 @@ uint8_t *bp_fetch_page(BufferPool *bp, int table_id, uint32_t page_no,
         return bp->pages[fi];
     }
 
-    /* Cache miss — the page is read from its table's file (or, for a
-     * new page, only checked to exist). Looked up before a victim is
-     * chosen, so a missing file evicts nothing. */
-    DiskManager *dm = file_of(bp, table_id);
-    if (!dm) return NULL;
+    /*
+     * Cache miss (section 15). The page goes into the hash before it is
+     * read, marked as being read (VALID, IO_PROGRESS, no BYTES_VALID), so
+     * a second thread missing on it finds it and waits on its latch
+     * instead of loading it twice. The table's file is looked up before
+     * a victim is chosen, so a missing file evicts nothing.
+     */
+    if (!file_of(bp, table_id)) return NULL;
 
-    /* find a victim frame (written out if dirty, then cleared) */
-    int victim = bp_acquire_frame(bp);
-    if (victim < 0) return NULL;
-
-    if (kind == BP_FETCH_NEW) {
-        /*
-         * Make the page in the pool, without reading back the zeros
-         * bp_alloc_page wrote: a zeroed frame, dirty, so it is written
-         * with a checksum like any other page (review finding 13). The
-         * caller runs page_init (or copies a page over it). This is what
-         * WAL redo will need too: a new page is created in the pool, not
-         * read.
-         */
-        memset(bp->pages[victim], 0, PAGE_SIZE);
-    } else {
-        /* Load the requested page into this frame */
-        if (disk_read_page(dm, page_no, bp->pages[victim]) != MYDB_OK)
+    /* steps 2, 2b and A: a victim, written out if dirty, its old page
+     * taken out of the hash; a victim a hit took meanwhile is given up */
+    int victim;
+    for (;;) {
+        victim = lru_claim_victim(bp);
+        if (victim < 0) return NULL;   /* every frame is in use */
+        BPFrameKey *v = &bp->keys[victim];
+        if (write_dirty_victim(bp, victim) != MYDB_OK) {
+            unpin_frame(v);            /* the disk is in trouble: give up */
             return NULL;
+        }
+        if (leave_old_page(bp, victim) == 0) break;
+        unpin_frame(v);
+    }
+    BPFrameKey *k = &bp->keys[victim];
 
-        /*
-         * Verify checksum on read, for every page. A new page is made in
-         * the pool (BP_FETCH_NEW) and never read from disk before it was
-         * written with a checksum, so a page that reads as all zeros
-         * (wiped, or never written) is an error, not an empty page
-         * (review finding 13).
-         */
-        if (page_verify_checksum(bp->pages[victim]) != MYDB_OK)
-            return NULL;
+    /* step B: the page into the hash, the victim latched X; or another
+     * thread got there first, and its frame is used as a hit */
+    int other = take_new_page(bp, victim, table_id, page_no);
+    if (other >= 0) {
+        unpin_frame(k);   /* our victim stays empty and clean: a good next victim */
+        /* see the hit path above: a new page cannot already be there */
+        if (kind == BP_FETCH_NEW) { unpin_frame(&bp->keys[other]); return NULL; }
+        lru_touch(bp, other);
+        if (latch_frame(bp, other, mode) != 0) return NULL;
+        *frame_id = other;
+        return bp->pages[other];
     }
 
-    bp_set_frame_page(bp, victim, table_id, page_no, kind == BP_FETCH_NEW);
-    /* pinned once by bp_set_frame_page; the bytes are already read, so
-     * the latch is free unless another thread found the page meanwhile,
-     * and then this waits for it */
-    if (latch_frame(bp, victim, mode) != 0) return NULL;
+    /* steps 5 and 6: read (or zero) with only our pin and the X latch.
+     * A failed read keeps the page in the hash with BYTES_VALID 0, as
+     * PostgreSQL does: the next thread that wants it reads it again
+     * (latch_frame), and a frame like that with no pin is a fine victim.
+     * So a hit never gets the failed bytes, and a flush never writes them
+     * (the frame is not dirty) (T-037). */
+    if (fill_frame(bp, victim, table_id, page_no, kind) != MYDB_OK) {
+        atomic_fetch_and_explicit(&k->state, ~BP_FRAME_IO_PROGRESS, memory_order_release);
+        bp_latch_unlock(&k->latch, BP_LATCH_X);
+        unpin_frame(k);
+        return NULL;
+    }
+    uint64_t done = BP_FRAME_BYTES_VALID;
+    if (kind == BP_FETCH_NEW) done |= BP_FRAME_DIRTY;   /* written with a checksum later */
+    atomic_fetch_or_explicit(&k->state, done, memory_order_release);
+    atomic_fetch_and_explicit(&k->state, ~BP_FRAME_IO_PROGRESS, memory_order_release);
+
+    /* step 7: X stays for a caller that wants X; for S, X is let go so
+     * threads waiting for S get in at once */
+    if (mode != BP_LATCH_X) {
+        bp_latch_unlock(&k->latch, BP_LATCH_X);
+        if (latch_frame(bp, victim, mode) != 0) return NULL;
+    }
     *frame_id = victim;
     return bp->pages[victim];
 }

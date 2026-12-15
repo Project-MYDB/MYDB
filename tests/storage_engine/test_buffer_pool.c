@@ -297,13 +297,16 @@ static void test_lru_order(void)
     destroy_pool(&bp);
 }
 
-/* A miss whose load fails (bad checksum) must leave the victim frame
- * empty, not still keyed as the evicted page with the new bytes in it
- * (T-037). Before the fix, the next fetch of page 1 was a "hit" that
- * returned the corrupt page's bytes. */
-static void test_failed_load_empties_victim(void)
+/* A miss whose load fails (bad checksum) must never leave the victim
+ * frame keyed as the evicted page with the new bytes in it (T-037).
+ * Before that fix, the next fetch of page 1 was a "hit" that returned the
+ * corrupt page's bytes. Since the miss path puts the page in the hash
+ * before reading it (step 5, section 15), the frame keeps the corrupt
+ * page instead, marked as not readable (BYTES_VALID 0), as PostgreSQL
+ * does; the next fetch of it reads it again. */
+static void test_failed_load_keeps_mapping(void)
 {
-    printf("\n[test_failed_load_empties_victim]\n");
+    printf("\n[test_failed_load_keeps_mapping]\n");
     cleanup();
 
     DiskManager dm;
@@ -337,8 +340,13 @@ static void test_failed_load_empties_victim(void)
 
     CHECK(bp_fetch_page(&bp, TABLE_ID, bad, BP_LATCH_S, BP_FETCH_READ, &fi) == NULL,
           "fetch of the corrupt page fails");
-    CHECK(!bp_frame_has(&bp.keys[0], BP_FRAME_VALID) && count_valid(&bp) == BUFFER_POOL_SIZE - 1,
-          "the victim frame is left empty");
+    BPFrameKey *k0 = &bp.keys[0];
+    CHECK(bp_frame_has(k0, BP_FRAME_VALID) && !bp_frame_has(k0, BP_FRAME_BYTES_VALID) &&
+          !bp_frame_has(k0, BP_FRAME_IO_PROGRESS) && k0->page_no == bad &&
+          bp_frame_get_pin_count(k0) == 0 && atomic_load(&k0->latch.writer) == 0,
+          "the victim frame keeps the corrupt page, not readable, no pin, latch free");
+    CHECK(mydb_hash_table_find_frame(&bp.page_hash, TABLE_ID, 1) == MYDB_HASH_TABLE_NONE,
+          "page 1, the old victim page, is gone from the hash");
 
     uint8_t *p1 = bp_fetch_page(&bp, TABLE_ID, 1, BP_LATCH_S, BP_FETCH_READ, &fi);
     PageHeader ph;
@@ -346,6 +354,23 @@ static void test_failed_load_empties_victim(void)
     CHECK(p1 != NULL && ph.page_no == 1,
           "page 1 is read again from disk, not served from the stale frame");
     if (p1) bp_release_page(&bp, fi, BP_LATCH_S, 0);
+
+    /* a hit on the not-readable page reads it again; still broken: fails */
+    CHECK(bp_fetch_page(&bp, TABLE_ID, bad, BP_LATCH_S, BP_FETCH_READ, &fi) == NULL &&
+          bp_frame_get_pin_count(k0) == 0 && !bp_frame_has(k0, BP_FRAME_BYTES_VALID),
+          "fetching it again fails again, nothing left pinned");
+
+    /* repaired on disk: the next fetch rereads it into the same frame */
+    page_init(buf, bad, PAGE_TYPE_DATA);
+    page_set_checksum(buf);
+    disk_write_page(&dm, bad, buf);
+    uint8_t *pb = bp_fetch_page(&bp, TABLE_ID, bad, BP_LATCH_S, BP_FETCH_READ, &fi);
+    if (pb) page_read_header(pb, &ph);
+    CHECK(pb != NULL && fi == 0 && ph.page_no == bad && bp_frame_has(k0, BP_FRAME_BYTES_VALID),
+          "once repaired, a fetch reads it again in the same frame");
+    CHECK(atomic_load(&k0->latch.readers) == 1 && atomic_load(&k0->latch.writer) == 0,
+          "and returns it in S, as asked");
+    if (pb) bp_release_page(&bp, fi, BP_LATCH_S, 0);
 
     disk_close(&dm);
     destroy_pool(&bp);
@@ -591,7 +616,10 @@ static void test_zero_page_refused(void)
     memset(zeros, 0, PAGE_SIZE);
     disk_write_page(&dm, pno, zeros);
     CHECK(bp_fetch_page(&bp, TABLE_ID, pno, BP_LATCH_S, BP_FETCH_READ, &fi) == NULL, "a page of zeros is refused");
-    CHECK(count_valid(&bp) == 0, "and no frame holds it");
+    int zf = mydb_hash_table_find_frame(&bp.page_hash, TABLE_ID, pno);
+    CHECK(zf >= 0 && !bp_frame_has(&bp.keys[zf], BP_FRAME_BYTES_VALID) &&
+          bp_frame_get_pin_count(&bp.keys[zf]) == 0,
+          "and no frame holds its bytes (mapped, not readable, no pin)");
 
     disk_close(&dm);
     destroy_pool(&bp);
@@ -956,6 +984,204 @@ static void test_hit_threads(void)
     destroy_pool(&bp);
 }
 
+/* ------------------------------------------------------------------ */
+/*  Step 5: the miss path with threads (section 15). Read-only: writing */
+/*  a dirty victim is not safe with threads until step 6, and           */
+/*  bp_alloc_page (DiskManager) is not thread-safe either.              */
+/* ------------------------------------------------------------------ */
+
+/* A page whose bytes say which page it is: its number at offset 200. */
+static void write_stamped_page(DiskManager *dm, uint32_t pno)
+{
+    uint8_t buf[PAGE_SIZE];
+    page_init(buf, pno, PAGE_TYPE_DATA);
+    memcpy(buf + USER_RECORDS_OFFSET, &pno, sizeof(pno));
+    page_set_checksum(buf);
+    disk_write_page(dm, pno, buf);
+}
+
+static uint32_t stamp_of(const uint8_t *page)
+{
+    uint32_t v;
+    memcpy(&v, page + USER_RECORDS_OFFSET, sizeof(v));
+    return v;
+}
+
+#define MS_THREADS 8
+#define MS_ROUNDS  200
+
+typedef struct {
+    BufferPool     *bp;
+    _Atomic uint32_t *page;      /* the page of this round, 0 = stop */
+    _Atomic int    *round;       /* bumped by the test to start a round */
+    _Atomic int    *ready;       /* threads that finished the round */
+    int             frame[MS_ROUNDS];
+    int             wrong;
+} SameWorker;
+
+static void *same_worker_main(void *arg)
+{
+    SameWorker *w = arg;
+    for (int r = 0; r < MS_ROUNDS; r++) {
+        while (atomic_load(w->round) <= r) ;            /* spin: start together */
+        uint32_t pno = atomic_load(w->page);
+        int fi = -1;
+        uint8_t *p = bp_fetch_page(w->bp, TABLE_ID, pno, BP_LATCH_S, BP_FETCH_READ, &fi);
+        if (!p || stamp_of(p) != pno) w->wrong++;
+        w->frame[r] = fi;
+        if (p) bp_release_page(w->bp, fi, BP_LATCH_S, 0);
+        atomic_fetch_add(w->ready, 1);
+    }
+    return NULL;
+}
+
+/* Threads missing on the same page at the same moment: it is loaded
+ * once, into one frame, and every thread gets that frame. */
+static void test_miss_same_page(void)
+{
+    printf("\n[test_miss_same_page]\n");
+    cleanup();
+
+    DiskManager dm;
+    disk_create(&dm, TEST_FILE);
+    for (uint32_t i = 0; i < MS_ROUNDS; i++) {
+        uint32_t pno;
+        disk_alloc_page(&dm, &pno);          /* pages 1 .. MS_ROUNDS */
+        write_stamped_page(&dm, pno);
+    }
+
+    static BufferPool bp;
+    init_pool(&bp, &dm, TABLE_ID);
+
+    _Atomic uint32_t page = 0;
+    _Atomic int round = 0, ready = 0;
+    static SameWorker wk[MS_THREADS];
+    pthread_t t[MS_THREADS];
+    for (int i = 0; i < MS_THREADS; i++) {
+        wk[i] = (SameWorker){ .bp = &bp, .page = &page, .round = &round, .ready = &ready };
+        pthread_create(&t[i], NULL, same_worker_main, &wk[i]);
+    }
+
+    int one_frame = 1, same_frame = 1;
+    for (int r = 0; r < MS_ROUNDS; r++) {
+        atomic_store(&page, (uint32_t)(r + 1));
+        atomic_store(&ready, 0);
+        atomic_store(&round, r + 1);                     /* go */
+        while (atomic_load(&ready) < MS_THREADS) ;
+        int holders = 0;
+        for (int f = 0; f < BUFFER_POOL_SIZE; f++)
+            if (bp_frame_has(&bp.keys[f], BP_FRAME_VALID) && bp.keys[f].table_id == TABLE_ID &&
+                bp.keys[f].page_no == (uint32_t)(r + 1))
+                holders++;
+        if (holders != 1) one_frame = 0;
+        for (int i = 1; i < MS_THREADS; i++)
+            if (wk[i].frame[r] != wk[0].frame[r]) same_frame = 0;
+    }
+    for (int i = 0; i < MS_THREADS; i++) pthread_join(t[i], NULL);
+
+    int wrong = 0;
+    for (int i = 0; i < MS_THREADS; i++) wrong += wk[i].wrong;
+    CHECK(wrong == 0, "every thread got the page, with the right bytes");
+    CHECK(one_frame, "each page is in exactly one frame (loaded once)");
+    CHECK(same_frame, "all threads got the same frame for it");
+
+    disk_close(&dm);
+    destroy_pool(&bp);
+}
+
+#define MT_PAGES    (BUFFER_POOL_SIZE + 904)   /* more pages than frames */
+#define MT_THREADS  8
+#define MT_OPS      20000
+
+typedef struct {
+    BufferPool   *bp;
+    unsigned      seed;
+    _Atomic long *wrong;
+    _Atomic long *failed;
+} MissWorker;
+
+static void *miss_worker_main(void *arg)
+{
+    MissWorker *w = arg;
+    unsigned r = w->seed;
+    for (int i = 0; i < MT_OPS; i++) {
+        r = r * 1103515245u + 12345u;
+        uint32_t pno = 1 + (r >> 4) % MT_PAGES;
+        BPLatchMode mode = ((r >> 24) % 4 == 0) ? BP_LATCH_X : BP_LATCH_S;
+        int fi;
+        uint8_t *p = bp_fetch_page(w->bp, TABLE_ID, pno, mode, BP_FETCH_READ, &fi);
+        if (!p) { atomic_fetch_add(w->failed, 1); continue; }
+        if (stamp_of(p) != pno || w->bp->keys[fi].page_no != pno) atomic_fetch_add(w->wrong, 1);
+        bp_release_page(w->bp, fi, mode, 0);
+    }
+    return NULL;
+}
+
+/* More pages than frames, many threads: misses evict all the time while
+ * other threads hit. Every fetch must get its own page's bytes, and the
+ * pool must end consistent. Run under TSan too. */
+static void test_miss_threads(void)
+{
+    printf("\n[test_miss_threads]\n");
+    cleanup();
+
+    DiskManager dm;
+    disk_create(&dm, TEST_FILE);
+    for (uint32_t i = 0; i < MT_PAGES; i++) {
+        uint32_t pno;
+        disk_alloc_page(&dm, &pno);          /* pages 1 .. MT_PAGES */
+        write_stamped_page(&dm, pno);
+    }
+
+    static BufferPool bp;
+    init_pool(&bp, &dm, TABLE_ID);
+
+    _Atomic long wrong = 0, failed = 0;
+    MissWorker wk[MT_THREADS];
+    pthread_t t[MT_THREADS];
+    for (int i = 0; i < MT_THREADS; i++) {
+        wk[i] = (MissWorker){ .bp = &bp, .seed = (unsigned)i * 104729u + 7u, .wrong = &wrong, .failed = &failed };
+        pthread_create(&t[i], NULL, miss_worker_main, &wk[i]);
+    }
+    for (int i = 0; i < MT_THREADS; i++) pthread_join(t[i], NULL);
+
+    CHECK(atomic_load(&failed) == 0, "every fetch succeeded");
+    CHECK(atomic_load(&wrong) == 0, "every fetch got its own page's bytes");
+
+    int clean = 1, mapped = 1, valid = 0;
+    static uint8_t seen[MT_PAGES + 1];
+    memset(seen, 0, sizeof(seen));
+    for (int f = 0; f < BUFFER_POOL_SIZE; f++) {
+        BPFrameKey *k = &bp.keys[f];
+        if (bp_frame_get_pin_count(k) != 0 || bp_frame_has(k, BP_FRAME_IO_PROGRESS) ||
+            atomic_load(&k->latch.readers) != 0 || atomic_load(&k->latch.writer) != 0)
+            clean = 0;
+        if (!bp_frame_has(k, BP_FRAME_VALID)) continue;
+        valid++;
+        if (!bp_frame_has(k, BP_FRAME_BYTES_VALID) || k->page_no == 0 || k->page_no > MT_PAGES ||
+            seen[k->page_no]++ ||
+            mydb_hash_table_find_frame(&bp.page_hash, TABLE_ID, k->page_no) != f ||
+            stamp_of(bp.pages[f]) != k->page_no)
+            mapped = 0;
+    }
+    CHECK(clean, "no pin, read or latch left");
+    CHECK(mapped, "every frame that holds a page is found under it in the hash, no page twice");
+    /* a frame can be left empty: the victim of a thread that lost the race
+     * to load a page (section 15, step B) */
+    printf("  (frames holding a page: %d of %d)\n", valid, BUFFER_POOL_SIZE);
+
+    int n = 0, ok = 1, prev = -1;
+    for (int f = bp.lru.head; f != MYDB_LRU_LIST_NONE && n <= BUFFER_POOL_SIZE; f = bp.lru.next[f]) {
+        if (bp.lru.prev[f] != prev) ok = 0;
+        prev = f;
+        n++;
+    }
+    CHECK(ok && n == BUFFER_POOL_SIZE && prev == bp.lru.tail, "LRU list still holds every frame once");
+
+    disk_close(&dm);
+    destroy_pool(&bp);
+}
+
 int main(void)
 {
     printf("=== test_buffer_pool ===\n");
@@ -966,7 +1192,7 @@ int main(void)
     test_lru_eviction();
     test_fill_from_frame0();
     test_lru_order();
-    test_failed_load_empties_victim();
+    test_failed_load_keeps_mapping();
     test_evict_table_clears_hash();
     test_init_keeps_page_bytes();
     test_storage_init_on_garbage();
@@ -980,6 +1206,8 @@ int main(void)
     test_clear_keeps_latch();
     test_hit_latch_modes();
     test_hit_threads();
+    test_miss_same_page();
+    test_miss_threads();
 
     printf("\nResults: %d/%d passed\n", tests_passed, tests_run);
     cleanup();
