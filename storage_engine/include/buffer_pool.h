@@ -168,8 +168,9 @@ void bp_destroy(BufferPool *bp);
  * the hash before reading it, then reads it under the frame's X latch and
  * verifies its checksum, so two threads missing on the same page load it
  * once. A failed read keeps the page in the hash, not yet readable; the
- * next fetch of it reads it again. Writing a dirty victim is not yet safe
- * with several threads (step 6, section 16).
+ * next fetch of it reads it again. A dirty victim is written under a
+ * try-S latch with IO_PROGRESS set, after the WAL rule (section 16); if
+ * that write fails, the fetch fails and the victim stays dirty.
  *
  * Returns NULL if page_no==0 (use disk_read_header directly), if the
  * table has no file in `files`, if all frames are pinned and no victim

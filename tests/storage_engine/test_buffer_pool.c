@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <pthread.h>
+#include <fcntl.h>
 #include <stdatomic.h>
 #include <time.h>
 
@@ -37,6 +38,17 @@ static void destroy_pool(BufferPool *bp)
 {
     bp_destroy(bp);
     mydb_hash_table_destroy(&files);
+}
+
+/* A pool on the heap. Every test's `static BufferPool bp` is 64 MB of
+ * static memory (the page bytes live in the struct); with enough tests
+ * that passes 1.5 GB, more than valgrind will map, so newer tests use
+ * this instead. pages[] needs 4 KB alignment (buffer_pool.h). */
+static BufferPool *heap_pool(void)
+{
+    BufferPool *bp = aligned_alloc(alignof(BufferPool), sizeof(BufferPool));
+    assert(bp != NULL);
+    return bp;
 }
 
 /* Frames holding a page (VALID set); replaces the old bp->num_valid. */
@@ -1182,6 +1194,184 @@ static void test_miss_threads(void)
     destroy_pool(&bp);
 }
 
+/* A dirty victim whose write fails: the fetch fails, and the victim is
+ * left as it was (still DIRTY, no write in progress, no pin, latch
+ * free), so a later write can retry it (section 16, 2b-5). */
+static void test_victim_write_fails(void)
+{
+    printf("\n[test_victim_write_fails]\n");
+    cleanup();
+
+    DiskManager dm;
+    disk_create(&dm, TEST_FILE);
+    for (int i = 0; i < BUFFER_POOL_SIZE + 1; i++) {
+        uint32_t pno;
+        alloc_valid_page(&dm, &pno);   /* pages 1 .. N+1 */
+    }
+
+    BufferPool *pool = heap_pool();
+    init_pool(pool, &dm, TABLE_ID);
+
+    /* fill the pool with dirty pages: every victim needs a write */
+    int fi;
+    for (uint32_t p = 1; p <= BUFFER_POOL_SIZE; p++) {
+        bp_fetch_page(pool, TABLE_ID, p, BP_LATCH_X, BP_FETCH_READ, &fi);
+        bp_release_page(pool, fi, BP_LATCH_X, 1);
+    }
+
+    /* a read-only fd: reads work, every write fails */
+    int real_fd = dm.fd;
+    dm.fd = open(TEST_FILE, O_RDONLY);
+    CHECK(bp_fetch_page(pool, TABLE_ID, BUFFER_POOL_SIZE + 1, BP_LATCH_S, BP_FETCH_READ, &fi) == NULL,
+          "a miss whose dirty victim cannot be written fails");
+    BPFrameKey *k0 = &pool->keys[0];   /* page 1, the LRU victim */
+    CHECK(bp_frame_has(k0, BP_FRAME_VALID | BP_FRAME_BYTES_VALID | BP_FRAME_DIRTY) &&
+          !bp_frame_has(k0, BP_FRAME_IO_PROGRESS) && k0->page_no == 1,
+          "the victim still holds its page, still DIRTY, no write in progress");
+    CHECK(bp_frame_get_pin_count(k0) == 0 && atomic_load(&k0->latch.readers) == 0 &&
+          atomic_load(&k0->latch.writer) == 0, "no pin, latch free");
+    CHECK(mydb_hash_table_find_frame(&pool->page_hash, TABLE_ID, BUFFER_POOL_SIZE + 1) ==
+          MYDB_HASH_TABLE_NONE, "the missed page was not put in the hash");
+    close(dm.fd);
+
+    dm.fd = real_fd;
+    uint8_t *p = bp_fetch_page(pool, TABLE_ID, BUFFER_POOL_SIZE + 1, BP_LATCH_S, BP_FETCH_READ, &fi);
+    CHECK(p != NULL, "with the file writable again, the same miss works");
+    if (p) bp_release_page(pool, fi, BP_LATCH_S, 0);
+
+    disk_close(&dm);
+    destroy_pool(pool);
+    free(pool);
+}
+
+/* ------------------------------------------------------------------ */
+/*  Step 6: writing a dirty victim with threads (section 16).           */
+/* ------------------------------------------------------------------ */
+
+#define DV_PAGES    (BUFFER_POOL_SIZE + 904)   /* more pages than frames */
+#define DV_THREADS  8
+#define DV_OPS      20000
+#define DV_WORDS    256   /* page region: word 0 = page number, 1.. = version */
+
+/*
+ * Page layout for this test, at USER_RECORDS_OFFSET: word 0 holds the
+ * page number, words 1 .. DV_WORDS-1 all hold the page's version. Only
+ * the page's owner thread (page % DV_THREADS) changes it, under X, so it
+ * knows the last version it wrote.
+ */
+static uint32_t dv_last[DV_PAGES + 1];   /* per page, written only by its owner */
+
+typedef struct {
+    BufferPool   *bp;
+    int           id;
+    unsigned      seed;
+    _Atomic long *torn;
+    _Atomic long *failed;
+} DirtyWorker;
+
+static void *dirty_worker_main(void *arg)
+{
+    DirtyWorker *w = arg;
+    unsigned r = w->seed;
+    for (int i = 0; i < DV_OPS; i++) {
+        r = r * 1103515245u + 12345u;
+        /* 3 in 4: one of this thread's own pages (k * DV_THREADS + id),
+         * changed 2 times in 3, so most frames are dirty and most victims
+         * have to be written; else any page, read */
+        uint32_t pno;
+        if ((r >> 28) % 4 != 0)
+            pno = (1 + (r >> 4) % (DV_PAGES / DV_THREADS - 1)) * DV_THREADS + (uint32_t)w->id;
+        else
+            pno = 1 + (r >> 4) % DV_PAGES;
+        int      mine = (int)(pno % DV_THREADS) == w->id;
+        int      writ = mine && ((r >> 24) % 3 != 0);
+        BPLatchMode mode = writ ? BP_LATCH_X : BP_LATCH_S;
+        int fi;
+        uint8_t *p = bp_fetch_page(w->bp, TABLE_ID, pno, mode, BP_FETCH_READ, &fi);
+        if (!p) { atomic_fetch_add(w->failed, 1); continue; }
+        uint32_t *reg = (uint32_t *)(p + USER_RECORDS_OFFSET);
+        if (writ) {
+            uint32_t v = dv_last[pno] + 1;
+            for (int j = 1; j < DV_WORDS; j++) reg[j] = v;
+            dv_last[pno] = v;
+        } else {
+            int whole = (reg[0] == pno);
+            for (int j = 2; whole && j < DV_WORDS; j++) if (reg[j] != reg[1]) whole = 0;
+            if (!whole) atomic_fetch_add(w->torn, 1);
+        }
+        bp_release_page(w->bp, fi, mode, writ);
+    }
+    return NULL;
+}
+
+/*
+ * Many threads change pages while misses evict them all the time, so
+ * dirty victims are written while other threads want the same pages.
+ * At the end everything is flushed and each page is read straight from
+ * disk: it must hold exactly its owner's last version. A victim written
+ * without its latch can lose a change (its DIRTY cleared over a newer
+ * change) or put half a change on disk. Run under TSan too.
+ */
+static void test_dirty_victim_threads(void)
+{
+    printf("\n[test_dirty_victim_threads]\n");
+    cleanup();
+
+    DiskManager dm;
+    disk_create(&dm, TEST_FILE);
+    for (uint32_t i = 0; i < DV_PAGES; i++) {
+        uint32_t pno;
+        disk_alloc_page(&dm, &pno);          /* pages 1 .. DV_PAGES, version 0 */
+        write_stamped_page(&dm, pno);
+        dv_last[pno] = 0;
+    }
+
+    BufferPool *pool = heap_pool();
+    init_pool(pool, &dm, TABLE_ID);
+
+    _Atomic long torn = 0, failed = 0;
+    DirtyWorker wk[DV_THREADS];
+    pthread_t t[DV_THREADS];
+    for (int i = 0; i < DV_THREADS; i++) {
+        wk[i] = (DirtyWorker){ .bp = pool, .id = i, .seed = (unsigned)i * 7907u + 3u,
+                               .torn = &torn, .failed = &failed };
+        pthread_create(&t[i], NULL, dirty_worker_main, &wk[i]);
+    }
+    for (int i = 0; i < DV_THREADS; i++) pthread_join(t[i], NULL);
+
+    CHECK(atomic_load(&failed) == 0, "every fetch succeeded");
+    CHECK(atomic_load(&torn) == 0, "no reader saw a half-changed page");
+
+    int clean = 1;
+    for (int f = 0; f < BUFFER_POOL_SIZE; f++) {
+        BPFrameKey *k = &pool->keys[f];
+        if (bp_frame_get_pin_count(k) != 0 || bp_frame_has(k, BP_FRAME_IO_PROGRESS) ||
+            atomic_load(&k->latch.readers) != 0 || atomic_load(&k->latch.writer) != 0)
+            clean = 0;
+    }
+    CHECK(clean, "no pin, write in progress or latch left");
+
+    CHECK(bp_flush_dirty_all(pool) == MYDB_OK, "final flush");
+    int lost = 0, bad = 0, written = 0;
+    uint8_t buf[PAGE_SIZE];
+    for (uint32_t pno = 1; pno <= DV_PAGES; pno++) {
+        if (disk_read_page(&dm, pno, buf) != MYDB_OK || page_verify_checksum(buf) != MYDB_OK) { bad++; continue; }
+        const uint32_t *reg = (const uint32_t *)(buf + USER_RECORDS_OFFSET);
+        int whole = (reg[0] == pno);
+        for (int j = 2; whole && j < DV_WORDS; j++) if (reg[j] != reg[1]) whole = 0;
+        if (!whole) bad++;
+        else if (reg[1] != dv_last[pno]) lost++;
+        if (dv_last[pno]) written++;
+    }
+    printf("  (pages changed: %d of %d)\n", written, DV_PAGES);
+    CHECK(bad == 0, "every page on disk is whole, with a valid checksum");
+    CHECK(lost == 0, "every page on disk holds its owner's last change (none lost)");
+
+    disk_close(&dm);
+    destroy_pool(pool);
+    free(pool);
+}
+
 int main(void)
 {
     printf("=== test_buffer_pool ===\n");
@@ -1208,6 +1398,8 @@ int main(void)
     test_hit_threads();
     test_miss_same_page();
     test_miss_threads();
+    test_victim_write_fails();
+    test_dirty_victim_threads();
 
     printf("\nResults: %d/%d passed\n", tests_passed, tests_run);
     cleanup();

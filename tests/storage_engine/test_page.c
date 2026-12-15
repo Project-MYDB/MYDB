@@ -230,6 +230,33 @@ static void test_checksum(void)
     CHECK(page_verify_checksum(pg) == MYDB_ERR, "checksum detects corruption");
 }
 
+/* The checksum bytes (0..3 and the trailer copy) belong to
+ * page_set_checksum alone: the buffer pool writes them while other
+ * threads may hold the page in S and read its header
+ * (BP_LATCH_IMPLEMENTATION.pdf, section 16). */
+static void test_header_leaves_checksum(void)
+{
+    printf("\n[test_header_leaves_checksum]\n");
+    page_init(pg, 4, PAGE_TYPE_DATA);
+    page_set_checksum(pg);
+    uint8_t head[4], tail[4];
+    memcpy(head, pg, 4);
+    memcpy(tail, pg + PAGE_SIZE - PAGE_TRAILER_SIZE, 4);
+
+    PageHeader h;
+    page_read_header(pg, &h);
+    h.next_page = 77;
+    page_write_header(pg, &h);
+    CHECK(memcmp(pg, head, 4) == 0 && memcmp(pg + PAGE_SIZE - PAGE_TRAILER_SIZE, tail, 4) == 0,
+          "page_write_header leaves the checksum bytes as they were");
+    page_read_header(pg, &h);
+    CHECK(h.next_page == 77 && h.page_no == 4, "the other header fields still round-trip");
+    CHECK(page_verify_checksum(pg) == MYDB_ERR,
+          "the old checksum no longer matches: only page_set_checksum updates it");
+    page_set_checksum(pg);
+    CHECK(page_verify_checksum(pg) == MYDB_OK, "and page_set_checksum makes it valid again");
+}
+
 /* ------------------------------------------------------------------ */
 
 int main(void)
@@ -242,6 +269,7 @@ int main(void)
     test_compact();
     test_full_page();
     test_checksum();
+    test_header_leaves_checksum();
 
     printf("\nResults: %d/%d passed\n", tests_passed, tests_run);
     return (tests_passed == tests_run) ? 0 : 1;

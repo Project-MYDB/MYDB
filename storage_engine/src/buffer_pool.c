@@ -24,33 +24,41 @@
  * if it does, the CAS fails and the frame is skipped. The victim is moved
  * to the head while lru_lock is held, so a miss takes that lock once; if
  * the victim is given up later it just sits at the head for a while.
- * Returns the frame, pinned once by us, or -1 if every frame is in use.
+ * Returns the frame, pinned once by us, or -1 if every frame is in use
+ * (pinned, or being read or written).
  */
 static int lru_claim_victim(BufferPool *bp)
 {
-    int victim = -1, dirty_seen = -1;
+    int victim = -1;
     bp_lru_lock(bp->lru_lock);
-    for (int fi = bp->lru.tail; fi != MYDB_LRU_LIST_NONE; fi = bp->lru.prev[fi]) {
-        BPFrameKey *k = &bp->keys[fi];
-        uint64_t st = atomic_load_explicit(&k->state, memory_order_acquire);
-        if ((st & BP_FRAME_PIN_MASK) || (st & BP_FRAME_IO_PROGRESS)) continue;
-        if (st & BP_FRAME_DIRTY) {              /* costs a write: keep looking */
-            if (dirty_seen < 0) dirty_seen = fi;
-            continue;
+    /* A scan that saw a free frame but lost every CAS to a hit scans
+     * again; only a scan that saw no free frame at all gives up. */
+    for (int free_seen = 1; victim < 0 && free_seen; ) {
+        int dirty_seen = -1;
+        free_seen = 0;
+        for (int fi = bp->lru.tail; fi != MYDB_LRU_LIST_NONE; fi = bp->lru.prev[fi]) {
+            BPFrameKey *k = &bp->keys[fi];
+            uint64_t st = atomic_load_explicit(&k->state, memory_order_acquire);
+            if ((st & BP_FRAME_PIN_MASK) || (st & BP_FRAME_IO_PROGRESS)) continue;
+            free_seen = 1;
+            if (st & BP_FRAME_DIRTY) {              /* costs a write: keep looking */
+                if (dirty_seen < 0) dirty_seen = fi;
+                continue;
+            }
+            if (atomic_compare_exchange_strong_explicit(&k->state, &st, st + BP_FRAME_PIN_ONE,
+                                                        memory_order_acquire, memory_order_relaxed)) {
+                victim = fi;
+                break;
+            }
         }
-        if (atomic_compare_exchange_strong_explicit(&k->state, &st, st + BP_FRAME_PIN_ONE,
-                                                    memory_order_acquire, memory_order_relaxed)) {
-            victim = fi;
-            break;
+        if (victim < 0 && dirty_seen >= 0) {        /* no clean frame: the dirty one */
+            BPFrameKey *k = &bp->keys[dirty_seen];
+            uint64_t st = atomic_load_explicit(&k->state, memory_order_acquire);
+            if (!(st & BP_FRAME_PIN_MASK) && !(st & BP_FRAME_IO_PROGRESS) &&
+                atomic_compare_exchange_strong_explicit(&k->state, &st, st + BP_FRAME_PIN_ONE,
+                                                        memory_order_acquire, memory_order_relaxed))
+                victim = dirty_seen;
         }
-    }
-    if (victim < 0 && dirty_seen >= 0) {        /* no clean frame: the dirty one */
-        BPFrameKey *k = &bp->keys[dirty_seen];
-        uint64_t st = atomic_load_explicit(&k->state, memory_order_acquire);
-        if (!(st & BP_FRAME_PIN_MASK) && !(st & BP_FRAME_IO_PROGRESS) &&
-            atomic_compare_exchange_strong_explicit(&k->state, &st, st + BP_FRAME_PIN_ONE,
-                                                    memory_order_acquire, memory_order_relaxed))
-            victim = dirty_seen;
     }
     if (victim >= 0)
         mydb_lru_list_move_to_front(&bp->lru, victim);
@@ -247,23 +255,81 @@ static int latch_frame(BufferPool *bp, int fi, BPLatchMode mode)
 }
 
 /*
- * Step 2b: if the victim holds a dirty page, write it out first, to the
- * victim's own file, found by the victim's table_id — the caller's table
- * is possibly a different one, and its file would get the victim's bytes.
- * On success the frame is clean, so leave_old_page can take it.
- *
- * NOT YET SAFE WITH SEVERAL THREADS: the page is written without its
- * latch, so a thread that pins and changes it meanwhile could have half
- * a change written, or its DIRTY cleared. Step 6 (section 16) writes it
- * under a try-S latch with IO_PROGRESS set, plus the WAL rule.
+ * The WAL rule: a page is written only after the log is durable up to
+ * the page's LSN, so recovery can always redo the changes on it. Empty
+ * until the WAL is wired in, which fills in the body here; the call is
+ * already where it belongs (BP_LATCH_IMPLEMENTATION.pdf, section 16).
  */
-static int write_dirty_victim(BufferPool *bp, int fi)
+static int wal_make_durable(uint64_t lsn)
+{
+    (void)lsn;
+    return MYDB_OK;
+}
+
+/* What write_dirty_victim found. */
+typedef enum {
+    VICTIM_READY,         /* clean now (or was): go on to leave_old_page */
+    VICTIM_BUSY,          /* someone holds it X, or writes it: pick another */
+    VICTIM_WRITE_FAILED   /* the write failed: the disk is in trouble */
+} VictimWrite;
+
+/*
+ * Step 2b (section 16): if the victim holds a dirty page, write it out
+ * first, to the victim's own file, found by the victim's table_id — the
+ * caller's table is possibly a different one, and its file would get the
+ * victim's bytes. The victim is pinned once, by us.
+ *
+ * The latch is only tried, in S, never waited for: the thread may hold
+ * B+ tree latches on other pages, and two threads splitting pages can
+ * each pick a page the other has latched as a victim; if they waited,
+ * both would wait forever (PostgreSQL hit exactly this). S is enough,
+ * because every change needs X, so the page cannot change while it is
+ * written, and readers can go on reading. That relies on the checksum
+ * bytes being touched only here (page_set_checksum), not by
+ * page_read_header / page_write_header. IO_PROGRESS, set with a CAS only
+ * if it was not set, makes sure only one of several S holders writes it.
+ *
+ * On success DIRTY and IO_PROGRESS are cleared in one fetch_and; nobody
+ * can have changed the page meanwhile, since we held S. After S is let
+ * go another thread may pin or dirty the page again before
+ * leave_old_page takes its bucket locks; leave_old_page's recheck
+ * catches that, and the write was still useful. On failure DIRTY stays.
+ */
+static VictimWrite write_dirty_victim(BufferPool *bp, int fi)
 {
     BPFrameKey *k = &bp->keys[fi];
-    if (!bp_frame_has(k, BP_FRAME_VALID | BP_FRAME_DIRTY)) return MYDB_OK;
-    if (write_frame(bp, fi) != MYDB_OK) return MYDB_ERR;
-    bp_mark_clean(k);
-    return MYDB_OK;
+    if (!bp_frame_has(k, BP_FRAME_VALID | BP_FRAME_DIRTY)) return VICTIM_READY;
+
+    if (!bp_latch_try_lock(&k->latch, BP_LATCH_S)) return VICTIM_BUSY;
+
+    uint64_t st = atomic_load_explicit(&k->state, memory_order_relaxed);
+    do {
+        if (st & BP_FRAME_IO_PROGRESS) {          /* another thread writes it */
+            bp_latch_unlock(&k->latch, BP_LATCH_S);
+            return VICTIM_BUSY;
+        }
+    } while (!atomic_compare_exchange_weak_explicit(&k->state, &st, st | BP_FRAME_IO_PROGRESS,
+                                                    memory_order_acquire, memory_order_relaxed));
+    if (!(st & BP_FRAME_DIRTY)) {                 /* written by someone else meanwhile */
+        atomic_fetch_and_explicit(&k->state, ~BP_FRAME_IO_PROGRESS, memory_order_release);
+        bp_latch_unlock(&k->latch, BP_LATCH_S);
+        return VICTIM_READY;
+    }
+
+    PageHeader hdr;
+    page_read_header(bp->pages[fi], &hdr);
+    int rc = wal_make_durable(hdr.lsn);
+    if (rc == MYDB_OK) rc = write_frame(bp, fi);   /* sets the checksum, pwrite */
+
+    if (rc == MYDB_OK) {
+        atomic_store_explicit(&k->oldest_modification, 0, memory_order_release);
+        atomic_fetch_and_explicit(&k->state, ~(BP_FRAME_DIRTY | BP_FRAME_IO_PROGRESS),
+                                  memory_order_release);
+    } else {
+        atomic_fetch_and_explicit(&k->state, ~BP_FRAME_IO_PROGRESS, memory_order_release);
+    }
+    bp_latch_unlock(&k->latch, BP_LATCH_S);
+    return (rc == MYDB_OK) ? VICTIM_READY : VICTIM_WRITE_FAILED;
 }
 
 /*
@@ -474,12 +540,13 @@ uint8_t *bp_fetch_page(BufferPool *bp, int table_id, uint32_t page_no,
         victim = lru_claim_victim(bp);
         if (victim < 0) return NULL;   /* every frame is in use */
         BPFrameKey *v = &bp->keys[victim];
-        if (write_dirty_victim(bp, victim) != MYDB_OK) {
+        VictimWrite vw = write_dirty_victim(bp, victim);
+        if (vw == VICTIM_WRITE_FAILED) {
             unpin_frame(v);            /* the disk is in trouble: give up */
             return NULL;
         }
-        if (leave_old_page(bp, victim) == 0) break;
-        unpin_frame(v);
+        if (vw == VICTIM_READY && leave_old_page(bp, victim) == 0) break;
+        unpin_frame(v);                /* in use again: pick another */
     }
     BPFrameKey *k = &bp->keys[victim];
 
