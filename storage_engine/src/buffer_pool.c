@@ -607,23 +607,30 @@ int bp_flush_page(BufferPool *bp, int table_id, uint32_t page_no)
 }
 
 /*
- * The page numbers of table_id's dirty pages, into pages[] (room for
- * BUFFER_POOL_SIZE); returns how many. Every bucket lock is held in S
- * while the keys are read: a frame's page identity only changes under
- * the X lock of the bucket holding that page (clear_frame_key,
- * set_frame_key), so the identities read here are whole and current. A
- * frame between two pages has VALID clear and is skipped. Nothing is
- * pinned: by the time the caller flushes a page it may have been
- * written by a victim or left the pool, and bp_flush_page handles both.
+ * The pages in the pool whose frame has every bit of flags set (VALID,
+ * or VALID | DIRTY), of table_id, or of every table when table_id is -1:
+ * each page number into pages[] and, if tables is not NULL, its table
+ * into tables[] (each with room for BUFFER_POOL_SIZE); returns how many.
+ *
+ * Every bucket lock is held in S while the keys are read. A frame's
+ * identity is written only by a thread that holds the bucket of that
+ * page in X (clear_frame_key, set_frame_key), so no such write runs
+ * during the scan and each (table_id, page_no) read is whole and
+ * current. A frame between two pages has VALID clear and is skipped.
+ * Nothing is pinned: by the time the caller uses a page it may have
+ * been written by a victim or left the pool; bp_flush_page and
+ * bp_evict_table find each page again through the hash and handle both.
  */
-static int dirty_pages_of_table(BufferPool *bp, int table_id, uint32_t *pages)
+static int get_pages(BufferPool *bp, int table_id, uint64_t flags,
+                     int32_t *tables, uint32_t *pages)
 {
     int n = 0;
     bp_hash_lock_all_s(&bp->page_hash, bp->hash_locks);
     for (int i = 0; i < BUFFER_POOL_SIZE; i++) {
         BPFrameKey *k = &bp->keys[i];
-        if (!bp_frame_has(k, BP_FRAME_VALID | BP_FRAME_DIRTY)) continue;
-        if (k->table_id != table_id) continue;
+        if (!bp_frame_has(k, flags)) continue;
+        if (table_id != -1 && k->table_id != table_id) continue;
+        if (tables) tables[n] = k->table_id;
         pages[n++] = k->page_no;
     }
     bp_hash_unlock_all_s(&bp->page_hash, bp->hash_locks);
@@ -643,7 +650,7 @@ int bp_flush_table(BufferPool *bp, int table_id)
 {
     uint32_t *pages = malloc(BUFFER_POOL_SIZE * sizeof(*pages));
     if (!pages) return MYDB_ERR;
-    int n = dirty_pages_of_table(bp, table_id, pages);
+    int n = get_pages(bp, table_id, BP_FRAME_VALID | BP_FRAME_DIRTY, NULL, pages);
 
     /*
      * Try to flush every dirty page belonging to this table even if one
@@ -658,31 +665,6 @@ int bp_flush_table(BufferPool *bp, int table_id)
 
     free(pages);
     return rc;
-}
-
-/*
- * Every dirty page in the pool: its table into tables[] and its page
- * number into pages[] (each with room for BUFFER_POOL_SIZE); returns how
- * many. Every bucket lock is held in S while the keys are
- * read. A frame's identity is written only by a thread that holds the
- * bucket of that page in X (clear_frame_key, set_frame_key), so no such
- * write runs during the scan and each (table_id, page_no) read is whole.
- * A frame between two pages has VALID clear and is skipped. Nothing is
- * pinned: bp_flush_page finds each page again through the hash.
- */
-static int dirty_pages_all(BufferPool *bp, int32_t *tables, uint32_t *pages)
-{
-    int n = 0;
-    bp_hash_lock_all_s(&bp->page_hash, bp->hash_locks);
-    for (int i = 0; i < BUFFER_POOL_SIZE; i++) {
-        BPFrameKey *k = &bp->keys[i];
-        if (!bp_frame_has(k, BP_FRAME_VALID | BP_FRAME_DIRTY)) continue;
-        tables[n] = k->table_id;
-        pages[n]  = k->page_no;
-        n++;
-    }
-    bp_hash_unlock_all_s(&bp->page_hash, bp->hash_locks);
-    return n;
 }
 
 /*
@@ -701,7 +683,7 @@ int bp_flush_dirty_all(BufferPool *bp)
         free(pages);
         return MYDB_ERR;
     }
-    int n = dirty_pages_all(bp, tables, pages);
+    int n = get_pages(bp, -1, BP_FRAME_VALID | BP_FRAME_DIRTY, tables, pages);
 
     int rc = MYDB_OK;
     for (int i = 0; i < n; i++)
@@ -726,25 +708,6 @@ int bp_alloc_page(BufferPool *bp, int table_id, uint32_t *page_no)
 }
 
 /*
- * The page numbers of every page of table_id in the pool, dirty or
- * clean, into pages[] (room for BUFFER_POOL_SIZE); returns how many. Read
- * with every bucket lock in S, as dirty_pages_all explains.
- */
-static int get_pages_of_table(BufferPool *bp, int table_id, uint32_t *pages)
-{
-    int n = 0;
-    bp_hash_lock_all_s(&bp->page_hash, bp->hash_locks);
-    for (int i = 0; i < BUFFER_POOL_SIZE; i++) {
-        BPFrameKey *k = &bp->keys[i];
-        if (!bp_frame_has(k, BP_FRAME_VALID)) continue;
-        if (k->table_id != table_id) continue;
-        pages[n++] = k->page_no;
-    }
-    bp_hash_unlock_all_s(&bp->page_hash, bp->hash_locks);
-    return n;
-}
-
-/*
  * Two passes, like the flushes: the table's pages are listed under the
  * bucket locks, then each is pinned through the hash and its key cleared
  * with clear_frame_key, dirty or not, under its bucket lock in X and only
@@ -757,7 +720,7 @@ int bp_evict_table(BufferPool *bp, int table_id)
 {
     uint32_t *pages = malloc(BUFFER_POOL_SIZE * sizeof(*pages));
     if (!pages) return MYDB_ERR;
-    int n = get_pages_of_table(bp, table_id, pages);
+    int n = get_pages(bp, table_id, BP_FRAME_VALID, NULL, pages);
 
     int rc = MYDB_OK;
     for (int i = 0; i < n; i++) {
