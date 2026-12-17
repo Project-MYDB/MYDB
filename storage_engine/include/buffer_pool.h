@@ -236,7 +236,10 @@ int bp_alloc_page(BufferPool *bp, int table_id, uint32_t *page_no);
  * Evict all pages for table_id from the pool (used during DROP TABLE
  * and after rollback). All pages for the table must be unpinned before
  * calling this. Does NOT flush — caller must call bp_flush_table first
- * if dirty pages should be persisted.
+ * if dirty pages should be persisted. A page that is pinned when its
+ * turn comes (in use, or picked as a victim by a concurrent miss) is
+ * left in the pool and MYDB_ERR returned; the table's other pages are
+ * still evicted. MYDB_ERR also if the page list could not be allocated.
  *
  * IMPORTANT: frames no longer store a DiskManager pointer (bp->dm[] is
  * gone), but a dirty frame still needs its table's file in `files` to be

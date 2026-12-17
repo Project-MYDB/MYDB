@@ -1710,6 +1710,189 @@ static void test_flush_all_latched(void)
     unlink(path_a); unlink(path_b);
 }
 
+/* ------------------------------------------------------------------ */
+/*  bp_evict_table: pages listed under the bucket locks, each pinned    */
+/*  through the hash and its key cleared with clear_frame_key.          */
+/* ------------------------------------------------------------------ */
+
+/* Dirty pages are dropped without a write; a pinned page is left in the
+ * pool and reported, while the table's other pages still go. */
+static void test_evict_table_latched(void)
+{
+    printf("\n[test_evict_table_latched]\n");
+    cleanup();
+
+    DiskManager dm;
+    disk_create(&dm, TEST_FILE);
+    uint32_t pno;
+    for (int i = 0; i < FT_PAGES; i++) alloc_valid_page(&dm, &pno);
+
+    BufferPool *pool = heap_pool();
+    init_pool(pool, &dm, TABLE_ID);
+
+    int fi;
+    for (uint32_t p = 1; p <= FT_PAGES; p++) {
+        uint8_t *page = bp_fetch_page(pool, TABLE_ID, p, BP_LATCH_X, BP_FETCH_READ, &fi);
+        memset(page + USER_RECORDS_OFFSET, 0x44, 256);
+        bp_release_page(pool, fi, BP_LATCH_X, 1);   /* dirty */
+    }
+
+    /* page 3 in use: held in S */
+    bp_fetch_page(pool, TABLE_ID, 3, BP_LATCH_S, BP_FETCH_READ, &fi);
+    CHECK(bp_evict_table(pool, TABLE_ID) == MYDB_ERR, "a page in use: evict reports it");
+    CHECK(count_valid(pool) == 1 && mydb_hash_table_find_frame(&pool->page_hash, TABLE_ID, 3) == fi,
+          "only the page in use is left, still in the hash");
+    CHECK(bp_frame_has(&pool->keys[fi], BP_FRAME_DIRTY) && bp_frame_get_pin_count(&pool->keys[fi]) == 1,
+          "it is untouched: still dirty, only the user's pin");
+    bp_release_page(pool, fi, BP_LATCH_S, 0);
+    CHECK(bp_evict_table(pool, TABLE_ID) == MYDB_OK && count_valid(pool) == 0,
+          "once released, evict drops it too");
+
+    int written = 0, left = 0;
+    uint8_t buf[PAGE_SIZE];
+    for (uint32_t p = 1; p <= FT_PAGES; p++) {
+        disk_read_page(&dm, p, buf);
+        if (buf[USER_RECORDS_OFFSET] == 0x44) written++;
+    }
+    for (int i = 0; i < BUFFER_POOL_SIZE; i++) {
+        BPFrameKey *k = &pool->keys[i];
+        if (atomic_load(&k->state) != 0 || atomic_load(&k->latch.readers) != 0 ||
+            atomic_load(&k->latch.writer) != 0) left++;
+    }
+    CHECK(written == 0, "the dropped changes were never written");
+    CHECK(left == 0, "every frame empty: no flag, pin or latch left");
+
+    disk_close(&dm);
+    destroy_pool(pool);
+    free(pool);
+}
+
+/*
+ * One thread loads table 1's pages and evicts the table, over and over,
+ * while reader threads read table 2, which has more pages than the pool,
+ * so their misses evict all the time, table 1's frames included. At the
+ * end the pool must be consistent: every frame with a page is found in
+ * the hash under its own key, the hash holds no other entries, and
+ * nothing is left pinned or latched. Run under TSan too.
+ */
+#define ET_PAGES_2  (BUFFER_POOL_SIZE + 512)
+#define ET_PAGES_1  64
+#define ET_READERS  6
+#define ET_OPS      20000
+
+typedef struct {
+    BufferPool   *bp;
+    unsigned      seed;
+    _Atomic long *failed;
+    _Atomic long *wrong;
+} EvictReader;
+
+static void *evict_reader_main(void *arg)
+{
+    EvictReader *w = arg;
+    unsigned r = w->seed;
+    for (int i = 0; i < ET_OPS; i++) {
+        r = r * 1103515245u + 12345u;
+        uint32_t pno = 1 + (r >> 4) % ET_PAGES_2;
+        int fi;
+        uint8_t *p = bp_fetch_page(w->bp, 2, pno, BP_LATCH_S, BP_FETCH_READ, &fi);
+        if (!p) { atomic_fetch_add(w->failed, 1); continue; }
+        if (stamp_of(p) != pno) atomic_fetch_add(w->wrong, 1);
+        bp_release_page(w->bp, fi, BP_LATCH_S, 0);
+    }
+    return NULL;
+}
+
+typedef struct {
+    BufferPool  *bp;
+    _Atomic int  stop;
+    long         rounds, busy;
+    _Atomic long wrong;
+} Evictor;
+
+static void *evictor_main(void *arg)
+{
+    Evictor *e = arg;
+    while (!atomic_load(&e->stop)) {
+        for (uint32_t p = 1; p <= ET_PAGES_1; p++) {
+            int fi;
+            uint8_t *page = bp_fetch_page(e->bp, 1, p, BP_LATCH_X, BP_FETCH_READ, &fi);
+            if (!page) continue;
+            if (stamp_of(page) != p) atomic_fetch_add(&e->wrong, 1);
+            bp_release_page(e->bp, fi, BP_LATCH_X, (p & 1));   /* half dirty */
+        }
+        /* a reader's miss may hold one of these frames as its victim for
+         * a moment: then that page stays and MYDB_ERR is returned */
+        if (bp_evict_table(e->bp, 1) != MYDB_OK) e->busy++;
+        e->rounds++;
+    }
+    return NULL;
+}
+
+static void test_evict_table_threads(void)
+{
+    printf("\n[test_evict_table_threads]\n");
+    const char *path_a = "/tmp/mydb_test_bp_a.mydb";
+    const char *path_b = "/tmp/mydb_test_bp_b.mydb";
+    unlink(path_a); unlink(path_b);
+
+    DiskManager dm_a, dm_b;
+    disk_create(&dm_a, path_a);
+    disk_create(&dm_b, path_b);
+    uint32_t pno;
+    for (uint32_t i = 0; i < ET_PAGES_1; i++) { disk_alloc_page(&dm_a, &pno); write_stamped_page(&dm_a, pno); }
+    for (uint32_t i = 0; i < ET_PAGES_2; i++) { disk_alloc_page(&dm_b, &pno); write_stamped_page(&dm_b, pno); }
+
+    BufferPool *pool = heap_pool();
+    mydb_hash_table_init(&files, 6);
+    mydb_hash_table_add_ptr(&files, 1, 0, &dm_a);
+    mydb_hash_table_add_ptr(&files, 2, 0, &dm_b);
+    bp_init(pool, &files);
+
+    _Atomic long failed = 0, wrong = 0;
+    EvictReader wk[ET_READERS];
+    pthread_t t[ET_READERS];
+    for (int i = 0; i < ET_READERS; i++) {
+        wk[i] = (EvictReader){ .bp = pool, .seed = (unsigned)i * 6151u + 11u,
+                               .failed = &failed, .wrong = &wrong };
+        pthread_create(&t[i], NULL, evict_reader_main, &wk[i]);
+    }
+    Evictor ev = { .bp = pool };
+    pthread_t te;
+    pthread_create(&te, NULL, evictor_main, &ev);
+    for (int i = 0; i < ET_READERS; i++) pthread_join(t[i], NULL);
+    atomic_store(&ev.stop, 1);
+    pthread_join(te, NULL);
+    printf("  (evict rounds: %ld, with a page in use: %ld)\n", ev.rounds, ev.busy);
+
+    CHECK(atomic_load(&failed) == 0, "every read succeeded");
+    CHECK(atomic_load(&wrong) == 0 && atomic_load(&ev.wrong) == 0,
+          "every fetch got the bytes of the page it asked for");
+    CHECK(bp_evict_table(pool, 1) == MYDB_OK, "with nothing running, evict succeeds");
+
+    int bad = 0, valid = 0, entries = 0, left = 0;
+    for (int i = 0; i < BUFFER_POOL_SIZE; i++) {
+        BPFrameKey *k = &pool->keys[i];
+        if (bp_frame_has(k, BP_FRAME_VALID)) {
+            valid++;
+            if (k->table_id == 1 ||
+                mydb_hash_table_find_frame(&pool->page_hash, k->table_id, k->page_no) != i) bad++;
+        }
+        if (bp_frame_get_pin_count(k) != 0 || bp_frame_has(k, BP_FRAME_IO_PROGRESS) ||
+            atomic_load(&k->latch.readers) != 0 || atomic_load(&k->latch.writer) != 0) left++;
+    }
+    for (uint32_t s = 0; s <= pool->page_hash.mask; s++)
+        if (pool->page_hash.slots[s].id != MYDB_HASH_TABLE_EMPTY_ID) entries++;
+    CHECK(bad == 0, "no page of table 1 left; every other page is in the hash under its own frame");
+    CHECK(entries == valid, "the hash holds exactly one entry per frame with a page");
+    CHECK(left == 0, "no pin, write in progress or latch left");
+
+    destroy_pool(pool);
+    free(pool);
+    disk_close(&dm_a); disk_close(&dm_b);
+    unlink(path_a); unlink(path_b);
+}
+
 int main(void)
 {
     printf("=== test_buffer_pool ===\n");
@@ -1743,6 +1926,8 @@ int main(void)
     test_dirty_threads_with_flusher();
     test_flush_all_latched();
     test_dirty_threads_with_flush_all();
+    test_evict_table_latched();
+    test_evict_table_threads();
 
     printf("\nResults: %d/%d passed\n", tests_passed, tests_run);
     cleanup();

@@ -102,14 +102,6 @@ static void unpin_frame(BPFrameKey *k)
     atomic_fetch_sub_explicit(&k->state, BP_FRAME_PIN_ONE, memory_order_release);
 }
 
-static void hash_remove(BufferPool *bp, int table_id, uint32_t page_no)
-{
-    BPHashWalk w;
-    bp_hash_walk_lock(&bp->page_hash, bp->hash_locks, table_id, page_no, true, &w);
-    mydb_hash_table_remove(&bp->page_hash, table_id, page_no);
-    bp_hash_walk_unlock(bp->hash_locks, &w);
-}
-
 /*
  * The file of table_id, from the owner's `files` table; NULL if the
  * table has none (a caller bug: a table is in `files` while it has
@@ -139,28 +131,6 @@ static void bp_mark_clean(BPFrameKey *k)
 {
     atomic_store_explicit(&k->oldest_modification, 0, memory_order_release);
     atomic_fetch_and_explicit(&k->state, ~BP_FRAME_DIRTY, memory_order_release);
-}
-
-/*
- * Clear frame fi: clear its state (no VALID, no pin, no flags), its page
- * identity and its oldest LSN, and remove its entry from the hash table,
- * so no lookup finds the old page in it. The latch is left alone: it is
- * never reset while the pool lives, because another thread may be using
- * it (bp_latch.h), so the key is not memset any more. The page bytes are
- * not touched; a later load overwrites them. The frame keeps its place in
- * the LRU list; lru_claim_victim() takes such frames like any clean one.
- * Used by bp_evict_table; a miss leaves its victim's old page with
- * clear_frame_key instead.
- */
-static void bp_clear_frame(BufferPool *bp, int fi)
-{
-    BPFrameKey *k = &bp->keys[fi];
-    if (!bp_frame_has(k, BP_FRAME_VALID)) return;
-    hash_remove(bp, k->table_id, k->page_no);
-    atomic_store_explicit(&k->state, 0, memory_order_release);
-    k->page_no  = 0;
-    k->table_id = 0;
-    atomic_store_explicit(&k->oldest_modification, 0, memory_order_relaxed);
 }
 
 /*
@@ -332,8 +302,20 @@ static FrameFlush try_flush_frame(BufferPool *bp, int fi)
  * Returns 0, or -1 if the victim is in use again (nothing changed; the
  * caller unpins it and picks another). A frame that held no page needs
  * nothing.
+ *
+ * bp_evict_table uses it too, for each page of the table it drops, also
+ * pinned once by the caller (through the hash). There the page's changes
+ * are thrown away on purpose, so drop_dirty lets a DIRTY page be cleared
+ * (DIRTY is cleared with VALID); the miss path passes false, because a
+ * victim that is dirty again must be written, not lost.
+ *
+ * The latch is left alone: it is never reset while the pool lives,
+ * because another thread may be using it (bp_latch.h). The page bytes
+ * are not touched; a later load overwrites them. The frame keeps its
+ * place in the LRU list; once unpinned, lru_claim_victim() takes it like
+ * any clean frame.
  */
-static int clear_frame_key(BufferPool *bp, int fi)
+static int clear_frame_key(BufferPool *bp, int fi, bool drop_dirty)
 {
     BPFrameKey *k = &bp->keys[fi];
     if (!bp_frame_has(k, BP_FRAME_VALID)) return 0;
@@ -346,12 +328,13 @@ static int clear_frame_key(BufferPool *bp, int fi)
     BPHashWalk w;
     bp_hash_walk_lock(&bp->page_hash, bp->hash_locks, old_table, old_page, true, &w);
     uint64_t st = atomic_load_explicit(&k->state, memory_order_acquire);
-    if ((st & BP_FRAME_PIN_MASK) != 1 || (st & BP_FRAME_DIRTY)) {
+    if ((st & BP_FRAME_PIN_MASK) != 1 || ((st & BP_FRAME_DIRTY) && !drop_dirty)) {
         bp_hash_walk_unlock(bp->hash_locks, &w);
         return -1;
     }
     mydb_hash_table_remove(&bp->page_hash, old_table, old_page);
-    atomic_fetch_and_explicit(&k->state, ~(BP_FRAME_VALID | BP_FRAME_BYTES_VALID),
+    atomic_fetch_and_explicit(&k->state,
+                              ~(BP_FRAME_VALID | BP_FRAME_BYTES_VALID | BP_FRAME_DIRTY),
                               memory_order_release);
     k->page_no  = 0;
     k->table_id = 0;
@@ -533,7 +516,7 @@ uint8_t *bp_fetch_page(BufferPool *bp, int table_id, uint32_t page_no,
             unpin_frame(v);            /* the disk is in trouble: give up */
             return NULL;
         }
-        if (flush == FLUSH_CLEAN && clear_frame_key(bp, victim) == 0) break;
+        if (flush == FLUSH_CLEAN && clear_frame_key(bp, victim, false) == 0) break;
         unpin_frame(v);                /* in use again: pick another */
     }
     BPFrameKey *k = &bp->keys[victim];
@@ -742,19 +725,54 @@ int bp_alloc_page(BufferPool *bp, int table_id, uint32_t *page_no)
     return disk_alloc_page(dm, page_no);
 }
 
-int bp_evict_table(BufferPool *bp, int table_id)
+/*
+ * The page numbers of every page of table_id in the pool, dirty or
+ * clean, into pages[] (room for BUFFER_POOL_SIZE); returns how many. Read
+ * with every bucket lock in S, as dirty_pages_all explains.
+ */
+static int get_pages_of_table(BufferPool *bp, int table_id, uint32_t *pages)
 {
+    int n = 0;
+    bp_hash_lock_all_s(&bp->page_hash, bp->hash_locks);
     for (int i = 0; i < BUFFER_POOL_SIZE; i++) {
         BPFrameKey *k = &bp->keys[i];
         if (!bp_frame_has(k, BP_FRAME_VALID)) continue;
         if (k->table_id != table_id) continue;
-        if (bp_frame_get_pin_count(k) > 0) return MYDB_ERR; /* still in use */
+        pages[n++] = k->page_no;
+    }
+    bp_hash_unlock_all_s(&bp->page_hash, bp->hash_locks);
+    return n;
+}
+
+/*
+ * Two passes, like the flushes: the table's pages are listed under the
+ * bucket locks, then each is pinned through the hash and its key cleared
+ * with clear_frame_key, dirty or not, under its bucket lock in X and only
+ * if our pin is the only one. A page in use (another pin) is left as it
+ * is and the others are still evicted; MYDB_ERR then. No latch is taken:
+ * with our pin the only one, nobody holds the latch, and once the hash
+ * entry is gone nobody can find the frame.
+ */
+int bp_evict_table(BufferPool *bp, int table_id)
+{
+    uint32_t *pages = malloc(BUFFER_POOL_SIZE * sizeof(*pages));
+    if (!pages) return MYDB_ERR;
+    int n = get_pages_of_table(bp, table_id, pages);
+
+    int rc = MYDB_OK;
+    for (int i = 0; i < n; i++) {
+        int fi = find_and_pin(bp, table_id, pages[i]);
+        if (fi < 0) continue;   /* left the pool meanwhile */
 
         /* Evict: just invalidate — caller must flush first.
          * Only the key and hash entry are cleared (there is no DM
          * pointer per frame any more); the page bytes stay until a later
          * load overwrites them. */
-        bp_clear_frame(bp, i);
+        if (clear_frame_key(bp, fi, true) != 0)
+            rc = MYDB_ERR;      /* still in use */
+        unpin_frame(&bp->keys[fi]);
     }
-    return MYDB_OK;
+
+    free(pages);
+    return rc;
 }
