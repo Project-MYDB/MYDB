@@ -36,18 +36,18 @@ static int lru_claim_victim(BufferPool *bp)
     for (int free_seen = 1; victim < 0 && free_seen; ) {
         int dirty_seen = -1;
         free_seen = 0;
-        for (int fi = bp->lru.tail; fi != MYDB_LRU_LIST_NONE; fi = bp->lru.prev[fi]) {
-            BPFrameKey *k = &bp->keys[fi];
+        for (int frame_idx = bp->lru.tail; frame_idx != MYDB_LRU_LIST_NONE; frame_idx = bp->lru.prev[frame_idx]) {
+            BPFrameKey *k = &bp->keys[frame_idx];
             uint64_t st = atomic_load_explicit(&k->state, memory_order_acquire);
             if ((st & BP_FRAME_PIN_MASK) || (st & BP_FRAME_IO_PROGRESS)) continue;
             free_seen = 1;
             if (st & BP_FRAME_DIRTY) {              /* costs a write: keep looking */
-                if (dirty_seen < 0) dirty_seen = fi;
+                if (dirty_seen < 0) dirty_seen = frame_idx;
                 continue;
             }
             if (atomic_compare_exchange_strong_explicit(&k->state, &st, st + BP_FRAME_PIN_ONE,
                                                         memory_order_acquire, memory_order_relaxed)) {
-                victim = fi;
+                victim = frame_idx;
                 break;
             }
         }
@@ -80,19 +80,20 @@ static int lru_claim_victim(BufferPool *bp)
 static int find_and_pin(BufferPool *bp, int table_id, uint32_t page_no)
 {
     BPHashWalk w;
-    int fi = bp_hash_find_frame(&bp->page_hash, bp->hash_locks, table_id, page_no, &w);
-    if (fi >= 0)
-        atomic_fetch_add_explicit(&bp->keys[fi].state, BP_FRAME_PIN_ONE, memory_order_acquire);
+    int frame_idx = bp_hash_find_frame(&bp->page_hash, bp->hash_locks, table_id, page_no, &w);
+    if (frame_idx >= 0)
+        atomic_fetch_add_explicit(&bp->keys[frame_idx].state, BP_FRAME_PIN_ONE, memory_order_acquire);
     bp_hash_walk_unlock(bp->hash_locks, &w);
-    return fi;
+    return frame_idx;
 }
 
-/* Move pinned frame fi to the head of the LRU list (MRU). Done while the
- * frame is pinned: after the unpin it may already hold another page. */
-static void lru_touch(BufferPool *bp, int fi)
+/* Move pinned frame frame_idx to the head of the LRU list (MRU). Done
+ * while the frame is pinned: after the unpin it may already hold another
+ * page. */
+static void lru_touch(BufferPool *bp, int frame_idx)
 {
     bp_lru_lock(bp->lru_lock);
-    mydb_lru_list_move_to_front(&bp->lru, fi);
+    mydb_lru_list_move_to_front(&bp->lru, frame_idx);
     bp_lru_unlock(bp->lru_lock);
 }
 
@@ -113,17 +114,17 @@ static DiskManager *file_of(const BufferPool *bp, int table_id)
 }
 
 /*
- * Write frame fi to its table's file, with a fresh checksum. Does not
+ * Write frame frame_idx to its table's file, with a fresh checksum. Does not
  * touch DIRTY: the caller clears it on success and leaves it set on
  * failure, so a later flush can retry the page.
  */
-static int write_frame_page(BufferPool *bp, int fi)
+static int write_frame_page(BufferPool *bp, int frame_idx)
 {
-    const BPFrameKey *k = &bp->keys[fi];
+    const BPFrameKey *k = &bp->keys[frame_idx];
     DiskManager *dm = file_of(bp, k->table_id);
     if (!dm) return MYDB_ERR;
-    page_set_checksum(bp->pages[fi]);
-    return disk_write_page(dm, k->page_no, bp->pages[fi]);
+    page_set_checksum(bp->pages[frame_idx]);
+    return disk_write_page(dm, k->page_no, bp->pages[frame_idx]);
 }
 
 /* The frame's write reached disk: it is clean now. */
@@ -134,12 +135,12 @@ static void bp_mark_clean(BPFrameKey *k)
 }
 
 /*
- * Put page (table_id, page_no) into frame fi's bytes: read it from its
+ * Put page (table_id, page_no) into frame frame_idx's bytes: read it from its
  * file and verify its checksum, or for a new page zero the frame. The
  * caller holds the frame's pin and its X latch. Returns MYDB_OK, or
  * MYDB_ERR if the file is missing or the read or the checksum fails.
  */
-static int load_frame_page(BufferPool *bp, int fi, int table_id, uint32_t page_no,
+static int load_frame_page(BufferPool *bp, int frame_idx, int table_id, uint32_t page_no,
                       BPFetchKind kind)
 {
     if (kind == BP_FETCH_NEW) {
@@ -151,7 +152,7 @@ static int load_frame_page(BufferPool *bp, int fi, int table_id, uint32_t page_n
          * WAL redo will need too: a new page is created in the pool, not
          * read.
          */
-        memset(bp->pages[fi], 0, PAGE_SIZE);
+        memset(bp->pages[frame_idx], 0, PAGE_SIZE);
         return MYDB_OK;
     }
 
@@ -159,7 +160,7 @@ static int load_frame_page(BufferPool *bp, int fi, int table_id, uint32_t page_n
     if (!dm) return MYDB_ERR;
 
     /* Load the requested page into this frame */
-    if (disk_read_page(dm, page_no, bp->pages[fi]) != MYDB_OK)
+    if (disk_read_page(dm, page_no, bp->pages[frame_idx]) != MYDB_OK)
         return MYDB_ERR;
 
     /*
@@ -168,12 +169,12 @@ static int load_frame_page(BufferPool *bp, int fi, int table_id, uint32_t page_n
      * with a checksum, so a page that reads as all zeros (wiped, or never
      * written) is an error, not an empty page (review finding 13).
      */
-    return page_verify_checksum(bp->pages[fi]);
+    return page_verify_checksum(bp->pages[frame_idx]);
 }
 
 /*
- * Latch pinned frame fi in `mode`. Getting the latch also means any read
- * of the page into the frame is over: the reading thread holds X for the
+ * Latch pinned frame frame_idx in `mode`. Getting the latch also means
+ * any read of the page into the frame is over: the reading thread holds X for the
  * whole read (section 15). If the bytes are still not valid, that read
  * failed; the page was left in the hash on purpose (section 15), so this
  * thread reads it again itself: S is let go, X taken, BYTES_VALID
@@ -181,9 +182,9 @@ static int load_frame_page(BufferPool *bp, int fi, int table_id, uint32_t page_n
  * page is read with IO_PROGRESS set. Returns 0 with the frame latched in
  * `mode`; if the read fails again, unlatches, unpins and returns -1.
  */
-static int latch_frame(BufferPool *bp, int fi, BPLatchMode mode)
+static int latch_frame(BufferPool *bp, int frame_idx, BPLatchMode mode)
 {
-    BPFrameKey *k = &bp->keys[fi];
+    BPFrameKey *k = &bp->keys[frame_idx];
     bp_latch_lock(&k->latch, mode);
     if (bp_frame_has(k, BP_FRAME_BYTES_VALID)) return 0;
 
@@ -194,7 +195,7 @@ static int latch_frame(BufferPool *bp, int fi, BPLatchMode mode)
     if (!bp_frame_has(k, BP_FRAME_BYTES_VALID)) {
         /* our pin keeps the frame's page identity from changing */
         atomic_fetch_or_explicit(&k->state, BP_FRAME_IO_PROGRESS, memory_order_relaxed);
-        int rc = load_frame_page(bp, fi, k->table_id, k->page_no, BP_FETCH_READ);
+        int rc = load_frame_page(bp, frame_idx, k->table_id, k->page_no, BP_FETCH_READ);
         if (rc == MYDB_OK)
             atomic_fetch_or_explicit(&k->state, BP_FRAME_BYTES_VALID, memory_order_release);
         atomic_fetch_and_explicit(&k->state, ~BP_FRAME_IO_PROGRESS, memory_order_release);
@@ -257,9 +258,9 @@ typedef enum {
  * clear_frame_key takes its bucket locks; clear_frame_key's recheck
  * catches that, and the write was still useful. On failure DIRTY stays.
  */
-static FrameFlush try_flush_frame(BufferPool *bp, int fi)
+static FrameFlush try_flush_frame(BufferPool *bp, int frame_idx)
 {
-    BPFrameKey *k = &bp->keys[fi];
+    BPFrameKey *k = &bp->keys[frame_idx];
     if (!bp_frame_has(k, BP_FRAME_VALID | BP_FRAME_DIRTY)) return FLUSH_CLEAN;
 
     if (!bp_latch_try_lock(&k->latch, BP_LATCH_SX)) return FLUSH_BUSY;
@@ -275,9 +276,9 @@ static FrameFlush try_flush_frame(BufferPool *bp, int fi)
     }
 
     PageHeader hdr;
-    page_read_header(bp->pages[fi], &hdr);
+    page_read_header(bp->pages[frame_idx], &hdr);
     int rc = wal_make_durable(hdr.lsn);
-    if (rc == MYDB_OK) rc = write_frame_page(bp, fi);   /* sets the checksum, pwrite */
+    if (rc == MYDB_OK) rc = write_frame_page(bp, frame_idx);   /* sets the checksum, pwrite */
 
     if (rc == MYDB_OK) {
         atomic_store_explicit(&k->oldest_modification, 0, memory_order_release);
@@ -315,9 +316,9 @@ static FrameFlush try_flush_frame(BufferPool *bp, int fi)
  * place in the LRU list; once unpinned, lru_claim_victim() takes it like
  * any clean frame.
  */
-static int clear_frame_key(BufferPool *bp, int fi, bool drop_dirty)
+static int clear_frame_key(BufferPool *bp, int frame_idx, bool drop_dirty)
 {
-    BPFrameKey *k = &bp->keys[fi];
+    BPFrameKey *k = &bp->keys[frame_idx];
     if (!bp_frame_has(k, BP_FRAME_VALID)) return 0;
 
     /* only a frame's sole pin holder changes its identity, and we hold a
@@ -344,8 +345,8 @@ static int clear_frame_key(BufferPool *bp, int fi, bool drop_dirty)
 }
 
 /*
- * Step B: give the emptied victim fi to page (table_id, page_no). The new
- * page's bucket locks are taken in X, so of two threads missing on the
+ * Step B: give the emptied victim frame_idx to page (table_id, page_no).
+ * The new page's bucket locks are taken in X, so of two threads missing on the
  * same page only one gets in at a time. If the page is already in the
  * hash, the other thread got there first: its frame is pinned for us and
  * returned, and our victim is left as it is (empty, clean, still pinned
@@ -355,12 +356,12 @@ static int clear_frame_key(BufferPool *bp, int fi, bool drop_dirty)
  * key is set to the new page, VALID and IO_PROGRESS set (BYTES_VALID
  * stays 0 until the read is done), and the page added to the hash. From
  * here on other threads find the page, pin it and wait on its latch
- * until the read is over. Returns -1 when fi now holds the page (latched
- * X), or the other thread's frame (pinned, not latched).
+ * until the read is over. Returns -1 when frame_idx now holds the page
+ * (latched X), or the other thread's frame (pinned, not latched).
  */
-static int set_frame_key(BufferPool *bp, int fi, int table_id, uint32_t page_no)
+static int set_frame_key(BufferPool *bp, int frame_idx, int table_id, uint32_t page_no)
 {
-    BPFrameKey *k = &bp->keys[fi];
+    BPFrameKey *k = &bp->keys[frame_idx];
     BPHashWalk w;
     bp_hash_walk_lock(&bp->page_hash, bp->hash_locks, table_id, page_no, true, &w);
 
@@ -378,7 +379,7 @@ static int set_frame_key(BufferPool *bp, int fi, int table_id, uint32_t page_no)
     k->page_no  = page_no;
     atomic_fetch_or_explicit(&k->state, BP_FRAME_VALID | BP_FRAME_IO_PROGRESS,
                              memory_order_release);
-    mydb_hash_table_add_frame(&bp->page_hash, table_id, page_no, fi);
+    mydb_hash_table_add_frame(&bp->page_hash, table_id, page_no, frame_idx);
     bp_hash_walk_unlock(bp->hash_locks, &w);
     return -1;
 }
@@ -484,15 +485,15 @@ uint8_t *bp_fetch_page(BufferPool *bp, int table_id, uint32_t page_no,
 
     /* Cache hit (section 14): pin under the bucket locks, move to MRU,
      * then latch */
-    int fi = find_and_pin(bp, table_id, page_no);
-    if (fi >= 0) {
+    int frame_idx = find_and_pin(bp, table_id, page_no);
+    if (frame_idx >= 0) {
         /* a page bp_alloc_page just made cannot be in the pool yet: the
          * caller passed a wrong page number */
-        if (kind == BP_FETCH_NEW) { unpin_frame(&bp->keys[fi]); return NULL; }
-        lru_touch(bp, fi);
-        if (latch_frame(bp, fi, mode) != 0) return NULL;
-        *frame_id = fi;
-        return bp->pages[fi];
+        if (kind == BP_FETCH_NEW) { unpin_frame(&bp->keys[frame_idx]); return NULL; }
+        lru_touch(bp, frame_idx);
+        if (latch_frame(bp, frame_idx, mode) != 0) return NULL;
+        *frame_id = frame_idx;
+        return bp->pages[frame_idx];
     }
 
     /*
@@ -724,16 +725,16 @@ int bp_evict_table(BufferPool *bp, int table_id)
 
     int rc = MYDB_OK;
     for (int i = 0; i < n; i++) {
-        int fi = find_and_pin(bp, table_id, pages[i]);
-        if (fi < 0) continue;   /* left the pool meanwhile */
+        int frame_idx = find_and_pin(bp, table_id, pages[i]);
+        if (frame_idx < 0) continue;   /* left the pool meanwhile */
 
         /* Evict: just invalidate — caller must flush first.
          * Only the key and hash entry are cleared (there is no DM
          * pointer per frame any more); the page bytes stay until a later
          * load overwrites them. */
-        if (clear_frame_key(bp, fi, true) != 0)
+        if (clear_frame_key(bp, frame_idx, true) != 0)
             rc = MYDB_ERR;      /* still in use */
-        unpin_frame(&bp->keys[fi]);
+        unpin_frame(&bp->keys[frame_idx]);
     }
 
     free(pages);

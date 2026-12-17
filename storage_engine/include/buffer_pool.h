@@ -17,11 +17,11 @@
  * B+ Tree go through here. Pages are cached in frames.
  *
  * Usage pattern:
- *   int fi;
+ *   int frame_idx;
  *   uint8_t *page = bp_fetch_page(bp, table_id, page_no, BP_LATCH_S,
- *                                 BP_FETCH_READ, &fi);
+ *                                 BP_FETCH_READ, &frame_idx);
  *   // ... read the page (BP_LATCH_X to modify it) ...
- *   bp_release_page(bp, fi, BP_LATCH_S, dirty_flag);
+ *   bp_release_page(bp, frame_idx, BP_LATCH_S, dirty_flag);
  *
  * A page stays in a frame until evicted. It cannot be evicted while it
  * is pinned (pin count in the frame's state word, bp_frame.h). Fetch
@@ -225,7 +225,7 @@ int bp_flush_dirty_all(BufferPool *bp);
  * Allocate a new page on disk: extend the table's file by one page and
  * set *page_no to its number. Only file space; the page is not put in a
  * frame. The caller then gets it with
- *   bp_fetch_page(bp, table_id, *page_no, BP_LATCH_X, BP_FETCH_NEW, &fi)
+ *   bp_fetch_page(bp, table_id, *page_no, BP_LATCH_X, BP_FETCH_NEW, &frame_idx)
  * (zeroed, dirty, latched X, not read) and runs page_init on it.
  * The table's file is found in `files`. Returns MYDB_ERR if it is not
  * there or the file cannot be extended; *page_no is INVALID_PAGE then.

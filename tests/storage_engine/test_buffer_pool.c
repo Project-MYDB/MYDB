@@ -109,14 +109,14 @@ static void test_fetch_and_unpin(void)
     init_pool(&bp, &dm, TABLE_ID);
 
     /* Fetch the page — should load from disk */
-    int fi = -1;
-    uint8_t *page = bp_fetch_page(&bp, TABLE_ID, pno, BP_LATCH_S, BP_FETCH_READ, &fi);
+    int frame_idx = -1;
+    uint8_t *page = bp_fetch_page(&bp, TABLE_ID, pno, BP_LATCH_S, BP_FETCH_READ, &frame_idx);
     CHECK(page != NULL, "bp_fetch_page returns non-NULL");
     CHECK(memcmp(page, wbuf, PAGE_SIZE) == 0, "fetched data matches disk");
-    CHECK(fi >= 0 && page == bp.pages[fi], "frame_id is the frame holding the page");
+    CHECK(frame_idx >= 0 && page == bp.pages[frame_idx], "frame_id is the frame holding the page");
 
     /* Release without marking dirty */
-    CHECK(bp_release_page(&bp, fi, BP_LATCH_S, 0) == MYDB_OK, "release succeeds");
+    CHECK(bp_release_page(&bp, frame_idx, BP_LATCH_S, 0) == MYDB_OK, "release succeeds");
 
     disk_close(&dm);
     destroy_pool(&bp);
@@ -136,11 +136,11 @@ static void test_dirty_flush(void)
     init_pool(&bp, &dm, TABLE_ID);
 
     /* Fetch, init as a valid page, modify the body, unpin as dirty */
-    int fi;
-    uint8_t *page = bp_fetch_page(&bp, TABLE_ID, pno, BP_LATCH_X, BP_FETCH_READ, &fi);
+    int frame_idx;
+    uint8_t *page = bp_fetch_page(&bp, TABLE_ID, pno, BP_LATCH_X, BP_FETCH_READ, &frame_idx);
     page_init(page, pno, PAGE_TYPE_DATA);
     memset(page + USER_RECORDS_OFFSET, 0xCD, 256);
-    bp_release_page(&bp, fi, BP_LATCH_X, 1); /* dirty=1 */
+    bp_release_page(&bp, frame_idx, BP_LATCH_X, 1); /* dirty=1 */
 
     /* Flush to disk explicitly */
     CHECK(bp_flush_page(&bp, TABLE_ID, pno) == MYDB_OK, "bp_flush_page succeeds");
@@ -202,10 +202,10 @@ static void test_lru_eviction(void)
 
     /* Fill all 64 frames by fetching pages 1..64 and immediately unpinning */
     for (int i = 1; i <= BUFFER_POOL_SIZE; i++) {
-        int fi;
-        uint8_t *p = bp_fetch_page(&bp, TABLE_ID, (uint32_t)i, BP_LATCH_S, BP_FETCH_READ, &fi);
+        int frame_idx;
+        uint8_t *p = bp_fetch_page(&bp, TABLE_ID, (uint32_t)i, BP_LATCH_S, BP_FETCH_READ, &frame_idx);
         CHECK(p != NULL, "fetch succeeds while frames available");
-        bp_release_page(&bp, fi, BP_LATCH_S, 0);
+        bp_release_page(&bp, frame_idx, BP_LATCH_S, 0);
     }
 
     /* Fetching one more page (65) should evict the LRU frame (page 1) */
@@ -238,10 +238,10 @@ static void test_fill_from_frame0(void)
     /* Fetch pages 1..3; each one must land in the next frame from 0 */
     for (int i = 0; i < 3; i++) {
         uint32_t pno = (uint32_t)(i + 1);
-        int fi;
-        uint8_t *p = bp_fetch_page(&bp, TABLE_ID, pno, BP_LATCH_S, BP_FETCH_READ, &fi);
-        CHECK(p == bp.pages[i] && fi == i, "page lands in the next frame from frame 0");
-        bp_release_page(&bp, fi, BP_LATCH_S, 0);
+        int frame_idx;
+        uint8_t *p = bp_fetch_page(&bp, TABLE_ID, pno, BP_LATCH_S, BP_FETCH_READ, &frame_idx);
+        CHECK(p == bp.pages[i] && frame_idx == i, "page lands in the next frame from frame 0");
+        bp_release_page(&bp, frame_idx, BP_LATCH_S, 0);
     }
 
     disk_close(&dm);
@@ -266,34 +266,34 @@ static void test_lru_order(void)
     init_pool(&bp, &dm, TABLE_ID);
 
     /* Fill the pool: page i+1 lands in frame i; LRU tail is page 1 */
-    int fi, f2;
+    int frame_idx, f2;
     for (int i = 1; i <= BUFFER_POOL_SIZE; i++) {
-        bp_fetch_page(&bp, TABLE_ID, (uint32_t)i, BP_LATCH_S, BP_FETCH_READ, &fi);
-        bp_release_page(&bp, fi, BP_LATCH_S, 0);
+        bp_fetch_page(&bp, TABLE_ID, (uint32_t)i, BP_LATCH_S, BP_FETCH_READ, &frame_idx);
+        bp_release_page(&bp, frame_idx, BP_LATCH_S, 0);
     }
 
     /* Hit on page 1 moves it to MRU, so page 2 (frame 1) is now LRU */
-    uint8_t *p1 = bp_fetch_page(&bp, TABLE_ID, 1, BP_LATCH_S, BP_FETCH_READ, &fi);
+    uint8_t *p1 = bp_fetch_page(&bp, TABLE_ID, 1, BP_LATCH_S, BP_FETCH_READ, &frame_idx);
     CHECK(p1 == bp.pages[0], "hit on page 1 returns frame 0");
-    bp_release_page(&bp, fi, BP_LATCH_S, 0);
+    bp_release_page(&bp, frame_idx, BP_LATCH_S, 0);
 
     /* Pin page 2, so the next miss must skip it and evict page 3 (frame 2) */
     bp_fetch_page(&bp, TABLE_ID, 2, BP_LATCH_S, BP_FETCH_READ, &f2);
-    uint8_t *pn1 = bp_fetch_page(&bp, TABLE_ID, BUFFER_POOL_SIZE + 1, BP_LATCH_S, BP_FETCH_READ, &fi);
+    uint8_t *pn1 = bp_fetch_page(&bp, TABLE_ID, BUFFER_POOL_SIZE + 1, BP_LATCH_S, BP_FETCH_READ, &frame_idx);
     CHECK(pn1 == bp.pages[2], "miss skips pinned page 2 and evicts page 3");
-    bp_release_page(&bp, fi, BP_LATCH_S, 0);
+    bp_release_page(&bp, frame_idx, BP_LATCH_S, 0);
     bp_release_page(&bp, f2, BP_LATCH_S, 0);
 
     /* Page 1 was touched, so it survived; page 3 was evicted */
-    CHECK(bp_fetch_page(&bp, TABLE_ID, 1, BP_LATCH_S, BP_FETCH_READ, &fi) == bp.pages[0],
+    CHECK(bp_fetch_page(&bp, TABLE_ID, 1, BP_LATCH_S, BP_FETCH_READ, &frame_idx) == bp.pages[0],
           "recently used page 1 is still cached");
-    bp_release_page(&bp, fi, BP_LATCH_S, 0);
+    bp_release_page(&bp, frame_idx, BP_LATCH_S, 0);
 
     /* Page 2 was touched by the pinned fetch, so the LRU page is now page 4
      * (frame 3) */
-    uint8_t *pn2 = bp_fetch_page(&bp, TABLE_ID, BUFFER_POOL_SIZE + 2, BP_LATCH_S, BP_FETCH_READ, &fi);
+    uint8_t *pn2 = bp_fetch_page(&bp, TABLE_ID, BUFFER_POOL_SIZE + 2, BP_LATCH_S, BP_FETCH_READ, &frame_idx);
     CHECK(pn2 == bp.pages[3], "next miss evicts page 4, the new LRU");
-    bp_release_page(&bp, fi, BP_LATCH_S, 0);
+    bp_release_page(&bp, frame_idx, BP_LATCH_S, 0);
 
     /* Walk the list both ways: every frame once, links agree */
     int n = 0, ok = 1, prev = -1;
@@ -344,13 +344,13 @@ static void test_failed_load_keeps_mapping(void)
     init_pool(&bp, &dm, TABLE_ID);
 
     /* Fill the pool: page 1 in frame 0 is the LRU victim */
-    int fi;
+    int frame_idx;
     for (int i = 1; i <= BUFFER_POOL_SIZE; i++) {
-        bp_fetch_page(&bp, TABLE_ID, (uint32_t)i, BP_LATCH_S, BP_FETCH_READ, &fi);
-        bp_release_page(&bp, fi, BP_LATCH_S, 0);
+        bp_fetch_page(&bp, TABLE_ID, (uint32_t)i, BP_LATCH_S, BP_FETCH_READ, &frame_idx);
+        bp_release_page(&bp, frame_idx, BP_LATCH_S, 0);
     }
 
-    CHECK(bp_fetch_page(&bp, TABLE_ID, bad, BP_LATCH_S, BP_FETCH_READ, &fi) == NULL,
+    CHECK(bp_fetch_page(&bp, TABLE_ID, bad, BP_LATCH_S, BP_FETCH_READ, &frame_idx) == NULL,
           "fetch of the corrupt page fails");
     BPFrameKey *k0 = &bp.keys[0];
     CHECK(bp_frame_has(k0, BP_FRAME_VALID) && !bp_frame_has(k0, BP_FRAME_BYTES_VALID) &&
@@ -360,15 +360,15 @@ static void test_failed_load_keeps_mapping(void)
     CHECK(mydb_hash_table_find_frame(&bp.page_hash, TABLE_ID, 1) == MYDB_HASH_TABLE_NONE,
           "page 1, the old victim page, is gone from the hash");
 
-    uint8_t *p1 = bp_fetch_page(&bp, TABLE_ID, 1, BP_LATCH_S, BP_FETCH_READ, &fi);
+    uint8_t *p1 = bp_fetch_page(&bp, TABLE_ID, 1, BP_LATCH_S, BP_FETCH_READ, &frame_idx);
     PageHeader ph;
     if (p1) page_read_header(p1, &ph);
     CHECK(p1 != NULL && ph.page_no == 1,
           "page 1 is read again from disk, not served from the stale frame");
-    if (p1) bp_release_page(&bp, fi, BP_LATCH_S, 0);
+    if (p1) bp_release_page(&bp, frame_idx, BP_LATCH_S, 0);
 
     /* a hit on the not-readable page reads it again; still broken: fails */
-    CHECK(bp_fetch_page(&bp, TABLE_ID, bad, BP_LATCH_S, BP_FETCH_READ, &fi) == NULL &&
+    CHECK(bp_fetch_page(&bp, TABLE_ID, bad, BP_LATCH_S, BP_FETCH_READ, &frame_idx) == NULL &&
           bp_frame_get_pin_count(k0) == 0 && !bp_frame_has(k0, BP_FRAME_BYTES_VALID),
           "fetching it again fails again, nothing left pinned");
 
@@ -376,13 +376,13 @@ static void test_failed_load_keeps_mapping(void)
     page_init(buf, bad, PAGE_TYPE_DATA);
     page_set_checksum(buf);
     disk_write_page(&dm, bad, buf);
-    uint8_t *pb = bp_fetch_page(&bp, TABLE_ID, bad, BP_LATCH_S, BP_FETCH_READ, &fi);
+    uint8_t *pb = bp_fetch_page(&bp, TABLE_ID, bad, BP_LATCH_S, BP_FETCH_READ, &frame_idx);
     if (pb) page_read_header(pb, &ph);
-    CHECK(pb != NULL && fi == 0 && ph.page_no == bad && bp_frame_has(k0, BP_FRAME_BYTES_VALID),
+    CHECK(pb != NULL && frame_idx == 0 && ph.page_no == bad && bp_frame_has(k0, BP_FRAME_BYTES_VALID),
           "once repaired, a fetch reads it again in the same frame");
     CHECK(atomic_load(&k0->latch.readers) == 1 && atomic_load(&k0->latch.writer) == 0,
           "and returns it in S, as asked");
-    if (pb) bp_release_page(&bp, fi, BP_LATCH_S, 0);
+    if (pb) bp_release_page(&bp, frame_idx, BP_LATCH_S, 0);
 
     disk_close(&dm);
     destroy_pool(&bp);
@@ -403,9 +403,9 @@ static void test_evict_table_clears_hash(void)
     static BufferPool bp;
     init_pool(&bp, &dm, 7);
 
-    int fi;
-    bp_fetch_page(&bp, 7, 1, BP_LATCH_S, BP_FETCH_READ, &fi);
-    bp_release_page(&bp, fi, BP_LATCH_S, 0);
+    int frame_idx;
+    bp_fetch_page(&bp, 7, 1, BP_LATCH_S, BP_FETCH_READ, &frame_idx);
+    bp_release_page(&bp, frame_idx, BP_LATCH_S, 0);
     CHECK(bp_evict_table(&bp, 7) == MYDB_OK && count_valid(&bp) == 0,
           "evict table empties its frame");
     CHECK(mydb_hash_table_find_frame(&bp.page_hash, 7, 1) == MYDB_HASH_TABLE_NONE,
@@ -485,8 +485,8 @@ static void test_page0_rejected(void)
     init_pool(&bp, &dm, TABLE_ID);
 
     /* page 0 must never go through the buffer pool */
-    int fi;
-    CHECK(bp_fetch_page(&bp, TABLE_ID, 0, BP_LATCH_S, BP_FETCH_READ, &fi) == NULL,
+    int frame_idx;
+    CHECK(bp_fetch_page(&bp, TABLE_ID, 0, BP_LATCH_S, BP_FETCH_READ, &frame_idx) == NULL,
           "bp_fetch_page(page 0) returns NULL");
 
     disk_close(&dm);
@@ -505,18 +505,18 @@ static void test_alloc_page(void)
     init_pool(&bp, &dm, TABLE_ID);
 
     uint32_t new_pno;
-    int fi;
+    int frame_idx;
     uint8_t *p = NULL;
     if (bp_alloc_page(&bp, TABLE_ID, &new_pno) == MYDB_OK)
         p = bp_fetch_page(&bp, TABLE_ID, new_pno, BP_LATCH_X,
-                           BP_FETCH_NEW, &fi);
+                           BP_FETCH_NEW, &frame_idx);
     CHECK(p != NULL,    "alloc, then a new-page fetch, gives the page");
     CHECK(new_pno == 1, "first allocated page is page 1");
 
     /* Init the page, write something into the body, and flush */
     page_init(p, new_pno, PAGE_TYPE_DATA);
     memset(p + USER_RECORDS_OFFSET, 0xEE, 256);
-    bp_release_page(&bp, fi, BP_LATCH_X, 1);
+    bp_release_page(&bp, frame_idx, BP_LATCH_X, 1);
     bp_flush_page(&bp, TABLE_ID, new_pno);
 
     /* Verify on disk: checksum is valid and the body bytes survived */
@@ -560,12 +560,12 @@ static void test_two_tables_write_to_own_files(void)
     int fetch_failures = 0;
     for (uint32_t p = 1; p <= N; p++) {
         for (int t = 1; t <= 2; t++) {
-            int fi;
-            uint8_t *page = bp_fetch_page(&bp, t, p, BP_LATCH_X, BP_FETCH_READ, &fi);
+            int frame_idx;
+            uint8_t *page = bp_fetch_page(&bp, t, p, BP_LATCH_X, BP_FETCH_READ, &frame_idx);
             if (!page) { fetch_failures++; continue; }
             uint32_t mark[2] = { (uint32_t)t, p };
             memcpy(page + 100, mark, sizeof(mark));
-            bp_release_page(&bp, fi, BP_LATCH_X, 1);
+            bp_release_page(&bp, frame_idx, BP_LATCH_X, 1);
         }
     }
     CHECK(fetch_failures == 0, "every page of both tables fetched");
@@ -609,25 +609,25 @@ static void test_zero_page_refused(void)
     init_pool(&bp, &dm, TABLE_ID);
 
     uint32_t pno;
-    int fi;
+    int frame_idx;
     uint8_t *p = NULL;
     if (bp_alloc_page(&bp, TABLE_ID, &pno) == MYDB_OK)
         p = bp_fetch_page(&bp, TABLE_ID, pno, BP_LATCH_X,
-                           BP_FETCH_NEW, &fi);
+                           BP_FETCH_NEW, &frame_idx);
     page_init(p, pno, PAGE_TYPE_DATA);
     memset(p + USER_RECORDS_OFFSET, 0x5A, 256);
-    bp_release_page(&bp, fi, BP_LATCH_X, 1);
+    bp_release_page(&bp, frame_idx, BP_LATCH_X, 1);
     CHECK(bp_flush_page(&bp, TABLE_ID, pno) == MYDB_OK, "page written");
     bp_evict_table(&bp, TABLE_ID);
-    CHECK(bp_fetch_page(&bp, TABLE_ID, pno, BP_LATCH_S, BP_FETCH_READ, &fi) != NULL, "the written page reads back");
-    bp_release_page(&bp, fi, BP_LATCH_S, 0);
+    CHECK(bp_fetch_page(&bp, TABLE_ID, pno, BP_LATCH_S, BP_FETCH_READ, &frame_idx) != NULL, "the written page reads back");
+    bp_release_page(&bp, frame_idx, BP_LATCH_S, 0);
     bp_evict_table(&bp, TABLE_ID);
 
     /* wipe it on disk */
     uint8_t zeros[PAGE_SIZE];
     memset(zeros, 0, PAGE_SIZE);
     disk_write_page(&dm, pno, zeros);
-    CHECK(bp_fetch_page(&bp, TABLE_ID, pno, BP_LATCH_S, BP_FETCH_READ, &fi) == NULL, "a page of zeros is refused");
+    CHECK(bp_fetch_page(&bp, TABLE_ID, pno, BP_LATCH_S, BP_FETCH_READ, &frame_idx) == NULL, "a page of zeros is refused");
     int zf = mydb_hash_table_find_frame(&bp.page_hash, TABLE_ID, pno);
     CHECK(zf >= 0 && !bp_frame_has(&bp.keys[zf], BP_FRAME_BYTES_VALID) &&
           bp_frame_get_pin_count(&bp.keys[zf]) == 0,
@@ -668,10 +668,10 @@ static void test_alloc_page_made_in_pool(void)
         if (p[i] != 0) zero = 0;
     CHECK(zero, "the new frame is all zeros");
 
-    int fi = mydb_hash_table_find_frame(&bp.page_hash, TABLE_ID, pno);
-    CHECK(fi >= 0 && bp_frame_has(&bp.keys[fi], BP_FRAME_DIRTY) && bp_frame_get_pin_count(&bp.keys[fi]) == 1,
+    int frame_idx = mydb_hash_table_find_frame(&bp.page_hash, TABLE_ID, pno);
+    CHECK(frame_idx >= 0 && bp_frame_has(&bp.keys[frame_idx], BP_FRAME_DIRTY) && bp_frame_get_pin_count(&bp.keys[frame_idx]) == 1,
           "it is keyed, pinned once, and dirty");
-    CHECK(afi == fi && !bp_latch_try_lock(&bp.keys[fi].latch, BP_LATCH_S),
+    CHECK(afi == frame_idx && !bp_latch_try_lock(&bp.keys[frame_idx].latch, BP_LATCH_S),
           "alloc gives back its frame, latched X (no S gets in)");
 
     page_init(p, pno, PAGE_TYPE_INDEX);
@@ -711,20 +711,20 @@ static void test_alloc_and_fetch_new(void)
     CHECK(bp_alloc_page(&bp, 99, &none) == MYDB_ERR && none == INVALID_PAGE,
           "alloc for a table with no file fails, page number INVALID_PAGE");
 
-    int fi = -1;
-    CHECK(bp_fetch_page(&bp, TABLE_ID, pno, BP_LATCH_S, BP_FETCH_NEW, &fi) == NULL &&
+    int frame_idx = -1;
+    CHECK(bp_fetch_page(&bp, TABLE_ID, pno, BP_LATCH_S, BP_FETCH_NEW, &frame_idx) == NULL &&
           count_valid(&bp) == 0, "a new-page fetch in S is refused, nothing cached");
 
-    uint8_t *p = bp_fetch_page(&bp, TABLE_ID, pno, BP_LATCH_X, BP_FETCH_NEW, &fi);
-    CHECK(p != NULL && fi >= 0 && bp_frame_has(&bp.keys[fi], BP_FRAME_DIRTY) &&
-          bp_frame_get_pin_count(&bp.keys[fi]) == 1, "in X: made in a frame, dirty, pinned");
+    uint8_t *p = bp_fetch_page(&bp, TABLE_ID, pno, BP_LATCH_X, BP_FETCH_NEW, &frame_idx);
+    CHECK(p != NULL && frame_idx >= 0 && bp_frame_has(&bp.keys[frame_idx], BP_FRAME_DIRTY) &&
+          bp_frame_get_pin_count(&bp.keys[frame_idx]) == 1, "in X: made in a frame, dirty, pinned");
     page_init(p, pno, PAGE_TYPE_DATA);
-    bp_release_page(&bp, fi, BP_LATCH_X, 1);
+    bp_release_page(&bp, frame_idx, BP_LATCH_X, 1);
 
     int fi2 = -1;
     CHECK(bp_fetch_page(&bp, TABLE_ID, pno, BP_LATCH_X, BP_FETCH_NEW, &fi2) == NULL &&
-          bp_frame_get_pin_count(&bp.keys[fi]) == 0 &&
-          atomic_load(&bp.keys[fi].latch.writer) == 0,
+          bp_frame_get_pin_count(&bp.keys[frame_idx]) == 0 &&
+          atomic_load(&bp.keys[frame_idx].latch.writer) == 0,
           "a new-page fetch of a cached page is refused, its pin given back");
 
     disk_close(&dm);
@@ -752,15 +752,15 @@ static void test_state_word(void)
 
     int f1 = -1, f2 = -1;
     bp_fetch_page(&bp, TABLE_ID, pno, BP_LATCH_S, BP_FETCH_READ, &f1);
-    int fi = mydb_hash_table_find_frame(&bp.page_hash, TABLE_ID, pno);
-    BPFrameKey *k = (fi >= 0) ? &bp.keys[fi] : &bp.keys[0];
-    CHECK(fi >= 0 && f1 == fi && atomic_load(&k->state) == (BP_FRAME_VALID | BP_FRAME_BYTES_VALID | 1),
+    int frame_idx = mydb_hash_table_find_frame(&bp.page_hash, TABLE_ID, pno);
+    BPFrameKey *k = (frame_idx >= 0) ? &bp.keys[frame_idx] : &bp.keys[0];
+    CHECK(frame_idx >= 0 && f1 == frame_idx && atomic_load(&k->state) == (BP_FRAME_VALID | BP_FRAME_BYTES_VALID | 1),
           "a load: VALID and BYTES_VALID, one pin, not dirty");
     CHECK(k->table_id == TABLE_ID && k->page_no == pno, "the key names the page");
     CHECK(atomic_load(&k->latch.readers) == 1, "and one S latch holder");
 
     bp_fetch_page(&bp, TABLE_ID, pno, BP_LATCH_S, BP_FETCH_READ, &f2);
-    CHECK(bp_frame_get_pin_count(k) == 2 && f2 == fi && atomic_load(&k->latch.readers) == 2,
+    CHECK(bp_frame_get_pin_count(k) == 2 && f2 == frame_idx && atomic_load(&k->latch.readers) == 2,
           "a hit adds a pin and an S holder");
     bp_release_page(&bp, f2, BP_LATCH_S, 1);
     CHECK(bp_frame_get_pin_count(k) == 1 && bp_frame_has(k, BP_FRAME_DIRTY) &&
@@ -768,7 +768,7 @@ static void test_state_word(void)
     bp_release_page(&bp, f1, BP_LATCH_S, 0);
     CHECK(bp_frame_get_pin_count(k) == 0 && bp_frame_has(k, BP_FRAME_DIRTY) &&
           atomic_load(&k->latch.readers) == 0, "release clean keeps DIRTY, latch free");
-    CHECK(bp_release_page(&bp, fi, BP_LATCH_S, 0) == MYDB_ERR && bp_frame_get_pin_count(k) == 0 &&
+    CHECK(bp_release_page(&bp, frame_idx, BP_LATCH_S, 0) == MYDB_ERR && bp_frame_get_pin_count(k) == 0 &&
           atomic_load(&k->latch.readers) == 0,
           "a release with no pin is refused, does not wrap the count or touch the latch");
     CHECK(bp_release_page(&bp, -1, BP_LATCH_S, 0) == MYDB_ERR &&
@@ -803,8 +803,8 @@ static void test_clear_keeps_latch(void)
     int f1;
     bp_fetch_page(&bp, TABLE_ID, pno, BP_LATCH_S, BP_FETCH_READ, &f1);
     bp_release_page(&bp, f1, BP_LATCH_S, 0);
-    int fi = mydb_hash_table_find_frame(&bp.page_hash, TABLE_ID, pno);
-    BPFrameKey *k = (fi >= 0) ? &bp.keys[fi] : &bp.keys[0];
+    int frame_idx = mydb_hash_table_find_frame(&bp.page_hash, TABLE_ID, pno);
+    BPFrameKey *k = (frame_idx >= 0) ? &bp.keys[frame_idx] : &bp.keys[0];
 
     bp_latch_lock(&k->latch, BP_LATCH_S);
     CHECK(bp_evict_table(&bp, TABLE_ID) == MYDB_OK, "evict the table");
@@ -842,11 +842,11 @@ typedef struct {
 static void *one_fetch_main(void *arg)
 {
     OneFetch *f = arg;
-    int fi;
-    uint8_t *p = bp_fetch_page(f->bp, TABLE_ID, f->pno, f->mode, BP_FETCH_READ, &fi);
+    int frame_idx;
+    uint8_t *p = bp_fetch_page(f->bp, TABLE_ID, f->pno, f->mode, BP_FETCH_READ, &frame_idx);
     atomic_store(&f->got, p != NULL);
     while (!atomic_load(&f->go)) sleep_ms(1);
-    if (p) bp_release_page(f->bp, fi, f->mode, 0);
+    if (p) bp_release_page(f->bp, frame_idx, f->mode, 0);
     return NULL;
 }
 
@@ -871,13 +871,13 @@ static void test_hit_latch_modes(void)
     init_pool(&bp, &dm, TABLE_ID);
 
     /* S and S: a second thread gets S while this one holds S */
-    int fi;
-    CHECK(bp_fetch_page(&bp, TABLE_ID, pno, BP_LATCH_S, BP_FETCH_READ, &fi) != NULL, "this thread holds S");
+    int frame_idx;
+    CHECK(bp_fetch_page(&bp, TABLE_ID, pno, BP_LATCH_S, BP_FETCH_READ, &frame_idx) != NULL, "this thread holds S");
     OneFetch a = { .bp = &bp, .pno = pno, .mode = BP_LATCH_S };
     pthread_t ta;
     pthread_create(&ta, NULL, one_fetch_main, &a);
     CHECK(got_within(&a, 2000), "another thread gets S at the same time");
-    CHECK(bp_frame_get_pin_count(&bp.keys[fi]) == 2, "two pins, one per holder");
+    CHECK(bp_frame_get_pin_count(&bp.keys[frame_idx]) == 2, "two pins, one per holder");
     atomic_store(&a.go, 1);
     pthread_join(ta, NULL);
 
@@ -887,14 +887,14 @@ static void test_hit_latch_modes(void)
     pthread_create(&tb, NULL, one_fetch_main, &b);
     sleep_ms(50);
     CHECK(!atomic_load(&b.got), "an X fetch waits while S is held");
-    CHECK(bp_frame_get_pin_count(&bp.keys[fi]) == 2,
+    CHECK(bp_frame_get_pin_count(&bp.keys[frame_idx]) == 2,
           "the waiting X thread already holds its pin (pin, then latch)");
-    bp_release_page(&bp, fi, BP_LATCH_S, 0);
+    bp_release_page(&bp, frame_idx, BP_LATCH_S, 0);
     CHECK(got_within(&b, 2000), "X gets in once S is released");
     atomic_store(&b.go, 1);
     pthread_join(tb, NULL);
 
-    BPFrameKey *k = &bp.keys[fi];
+    BPFrameKey *k = &bp.keys[frame_idx];
     CHECK(bp_frame_get_pin_count(k) == 0 && atomic_load(&k->latch.readers) == 0 &&
           atomic_load(&k->latch.writer) == 0, "all released: no pin, latch free");
 
@@ -923,8 +923,8 @@ static void *hit_worker_main(void *arg)
         uint32_t pno  = 1 + (r >> 8) % HT_PAGES;
         int      writ = ((r >> 20) % 5) == 0;          /* 1 in 5 changes the page */
         BPLatchMode mode = writ ? BP_LATCH_X : BP_LATCH_S;
-        int fi;
-        uint8_t *p = bp_fetch_page(w->bp, TABLE_ID, pno, mode, BP_FETCH_READ, &fi);
+        int frame_idx;
+        uint8_t *p = bp_fetch_page(w->bp, TABLE_ID, pno, mode, BP_FETCH_READ, &frame_idx);
         if (!p) { atomic_fetch_add(w->failed, 1); continue; }
         uint32_t *region = (uint32_t *)(p + USER_RECORDS_OFFSET);
         if (writ) {
@@ -933,7 +933,7 @@ static void *hit_worker_main(void *arg)
             for (int j = 1; j < HT_WORDS; j++)
                 if (region[j] != region[0]) { atomic_fetch_add(w->torn, 1); break; }
         }
-        bp_release_page(w->bp, fi, mode, writ);
+        bp_release_page(w->bp, frame_idx, mode, writ);
     }
     return NULL;
 }
@@ -957,9 +957,9 @@ static void test_hit_threads(void)
     static BufferPool bp;
     init_pool(&bp, &dm, TABLE_ID);
     for (uint32_t p = 1; p <= HT_PAGES; p++) {   /* load them all: only hits below */
-        int fi;
-        bp_fetch_page(&bp, TABLE_ID, p, BP_LATCH_S, BP_FETCH_READ, &fi);
-        bp_release_page(&bp, fi, BP_LATCH_S, 0);
+        int frame_idx;
+        bp_fetch_page(&bp, TABLE_ID, p, BP_LATCH_S, BP_FETCH_READ, &frame_idx);
+        bp_release_page(&bp, frame_idx, BP_LATCH_S, 0);
     }
 
     _Atomic long torn = 0, failed = 0;
@@ -1037,11 +1037,11 @@ static void *same_worker_main(void *arg)
     for (int r = 0; r < MS_ROUNDS; r++) {
         while (atomic_load(w->round) <= r) ;            /* spin: start together */
         uint32_t pno = atomic_load(w->page);
-        int fi = -1;
-        uint8_t *p = bp_fetch_page(w->bp, TABLE_ID, pno, BP_LATCH_S, BP_FETCH_READ, &fi);
+        int frame_idx = -1;
+        uint8_t *p = bp_fetch_page(w->bp, TABLE_ID, pno, BP_LATCH_S, BP_FETCH_READ, &frame_idx);
         if (!p || stamp_of(p) != pno) w->wrong++;
-        w->frame[r] = fi;
-        if (p) bp_release_page(w->bp, fi, BP_LATCH_S, 0);
+        w->frame[r] = frame_idx;
+        if (p) bp_release_page(w->bp, frame_idx, BP_LATCH_S, 0);
         atomic_fetch_add(w->ready, 1);
     }
     return NULL;
@@ -1120,11 +1120,11 @@ static void *miss_worker_main(void *arg)
         r = r * 1103515245u + 12345u;
         uint32_t pno = 1 + (r >> 4) % MT_PAGES;
         BPLatchMode mode = ((r >> 24) % 4 == 0) ? BP_LATCH_X : BP_LATCH_S;
-        int fi;
-        uint8_t *p = bp_fetch_page(w->bp, TABLE_ID, pno, mode, BP_FETCH_READ, &fi);
+        int frame_idx;
+        uint8_t *p = bp_fetch_page(w->bp, TABLE_ID, pno, mode, BP_FETCH_READ, &frame_idx);
         if (!p) { atomic_fetch_add(w->failed, 1); continue; }
-        if (stamp_of(p) != pno || w->bp->keys[fi].page_no != pno) atomic_fetch_add(w->wrong, 1);
-        bp_release_page(w->bp, fi, mode, 0);
+        if (stamp_of(p) != pno || w->bp->keys[frame_idx].page_no != pno) atomic_fetch_add(w->wrong, 1);
+        bp_release_page(w->bp, frame_idx, mode, 0);
     }
     return NULL;
 }
@@ -1213,16 +1213,16 @@ static void test_victim_write_fails(void)
     init_pool(pool, &dm, TABLE_ID);
 
     /* fill the pool with dirty pages: every victim needs a write */
-    int fi;
+    int frame_idx;
     for (uint32_t p = 1; p <= BUFFER_POOL_SIZE; p++) {
-        bp_fetch_page(pool, TABLE_ID, p, BP_LATCH_X, BP_FETCH_READ, &fi);
-        bp_release_page(pool, fi, BP_LATCH_X, 1);
+        bp_fetch_page(pool, TABLE_ID, p, BP_LATCH_X, BP_FETCH_READ, &frame_idx);
+        bp_release_page(pool, frame_idx, BP_LATCH_X, 1);
     }
 
     /* a read-only fd: reads work, every write fails */
     int real_fd = dm.fd;
     dm.fd = open(TEST_FILE, O_RDONLY);
-    CHECK(bp_fetch_page(pool, TABLE_ID, BUFFER_POOL_SIZE + 1, BP_LATCH_S, BP_FETCH_READ, &fi) == NULL,
+    CHECK(bp_fetch_page(pool, TABLE_ID, BUFFER_POOL_SIZE + 1, BP_LATCH_S, BP_FETCH_READ, &frame_idx) == NULL,
           "a miss whose dirty victim cannot be written fails");
     BPFrameKey *k0 = &pool->keys[0];   /* page 1, the LRU victim */
     CHECK(bp_frame_has(k0, BP_FRAME_VALID | BP_FRAME_BYTES_VALID | BP_FRAME_DIRTY) &&
@@ -1235,9 +1235,9 @@ static void test_victim_write_fails(void)
     close(dm.fd);
 
     dm.fd = real_fd;
-    uint8_t *p = bp_fetch_page(pool, TABLE_ID, BUFFER_POOL_SIZE + 1, BP_LATCH_S, BP_FETCH_READ, &fi);
+    uint8_t *p = bp_fetch_page(pool, TABLE_ID, BUFFER_POOL_SIZE + 1, BP_LATCH_S, BP_FETCH_READ, &frame_idx);
     CHECK(p != NULL, "with the file writable again, the same miss works");
-    if (p) bp_release_page(pool, fi, BP_LATCH_S, 0);
+    if (p) bp_release_page(pool, frame_idx, BP_LATCH_S, 0);
 
     disk_close(&dm);
     destroy_pool(pool);
@@ -1286,8 +1286,8 @@ static void *dirty_worker_main(void *arg)
         int      mine = (int)(pno % DV_THREADS) == w->id;
         int      writ = mine && ((r >> 24) % 3 != 0);
         BPLatchMode mode = writ ? BP_LATCH_X : BP_LATCH_S;
-        int fi;
-        uint8_t *p = bp_fetch_page(w->bp, TABLE_ID, pno, mode, BP_FETCH_READ, &fi);
+        int frame_idx;
+        uint8_t *p = bp_fetch_page(w->bp, TABLE_ID, pno, mode, BP_FETCH_READ, &frame_idx);
         if (!p) { atomic_fetch_add(w->failed, 1); continue; }
         uint32_t *reg = (uint32_t *)(p + USER_RECORDS_OFFSET);
         if (writ) {
@@ -1299,7 +1299,7 @@ static void *dirty_worker_main(void *arg)
             for (int j = 2; whole && j < DV_WORDS; j++) if (reg[j] != reg[1]) whole = 0;
             if (!whole) atomic_fetch_add(w->torn, 1);
         }
-        bp_release_page(w->bp, fi, mode, writ);
+        bp_release_page(w->bp, frame_idx, mode, writ);
     }
     return NULL;
 }
@@ -1466,9 +1466,9 @@ static void test_flush_page_latched(void)
 
     /* X held and the page changed: the flush waits, and once X is let go
      * (dirty) it writes the changed bytes, not the old ones */
-    int fi;
-    uint8_t *page = bp_fetch_page(pool, TABLE_ID, pno, BP_LATCH_X, BP_FETCH_READ, &fi);
-    BPFrameKey *k = &pool->keys[fi];
+    int frame_idx;
+    uint8_t *page = bp_fetch_page(pool, TABLE_ID, pno, BP_LATCH_X, BP_FETCH_READ, &frame_idx);
+    BPFrameKey *k = &pool->keys[frame_idx];
     memset(page + USER_RECORDS_OFFSET, 0xAB, 256);
 
     OneFlush a = { .bp = pool, .pno = pno };
@@ -1477,7 +1477,7 @@ static void test_flush_page_latched(void)
     sleep_ms(50);
     CHECK(!atomic_load(&a.done), "the flush waits while X is held");
     CHECK(bp_frame_get_pin_count(k) == 2, "the waiting flush holds a pin");
-    bp_release_page(pool, fi, BP_LATCH_X, 1);
+    bp_release_page(pool, frame_idx, BP_LATCH_X, 1);
     CHECK(flushed_within(&a, 2000) && a.rc == MYDB_OK, "the flush finishes once X is let go");
     pthread_join(ta, NULL);
 
@@ -1494,7 +1494,7 @@ static void test_flush_page_latched(void)
 
     /* another writer holds SX: the flush waits for it too; readers in S
      * are not kept out */
-    page = bp_fetch_page(pool, TABLE_ID, pno, BP_LATCH_SX, BP_FETCH_READ, &fi);
+    page = bp_fetch_page(pool, TABLE_ID, pno, BP_LATCH_SX, BP_FETCH_READ, &frame_idx);
     OneFlush b = { .bp = pool, .pno = pno };
     pthread_t tb;
     pthread_create(&tb, NULL, one_flush_main, &b);
@@ -1506,7 +1506,7 @@ static void test_flush_page_latched(void)
     CHECK(got_within(&r, 2000), "a reader still gets S meanwhile");
     atomic_store(&r.go, 1);
     pthread_join(tr, NULL);
-    bp_release_page(pool, fi, BP_LATCH_SX, 0);
+    bp_release_page(pool, frame_idx, BP_LATCH_SX, 0);
     CHECK(flushed_within(&b, 2000) && b.rc == MYDB_OK, "the flush finishes once SX is let go");
     pthread_join(tb, NULL);
 
@@ -1561,18 +1561,18 @@ static void test_flush_table_latched(void)
 
     /* every page of both tables changed and dirty: 0x11 for table 1,
      * 0x22 for table 2 */
-    int fi;
+    int frame_idx;
     for (uint32_t p = 1; p <= FT_PAGES; p++) {
         for (int t = 1; t <= 2; t++) {
-            uint8_t *page = bp_fetch_page(pool, t, p, BP_LATCH_X, BP_FETCH_READ, &fi);
+            uint8_t *page = bp_fetch_page(pool, t, p, BP_LATCH_X, BP_FETCH_READ, &frame_idx);
             memset(page + USER_RECORDS_OFFSET, t == 1 ? 0x11 : 0x22, 256);
-            bp_release_page(pool, fi, BP_LATCH_X, 1);
+            bp_release_page(pool, frame_idx, BP_LATCH_X, 1);
         }
     }
 
     /* page 1 of table 1 held in X and changed again: the flush waits for
      * it and writes the newer bytes */
-    uint8_t *held = bp_fetch_page(pool, 1, 1, BP_LATCH_X, BP_FETCH_READ, &fi);
+    uint8_t *held = bp_fetch_page(pool, 1, 1, BP_LATCH_X, BP_FETCH_READ, &frame_idx);
     memset(held + USER_RECORDS_OFFSET, 0x33, 256);
 
     TableFlush f = { .bp = pool, .table_id = 1 };
@@ -1580,7 +1580,7 @@ static void test_flush_table_latched(void)
     pthread_create(&tf, NULL, table_flush_main, &f);
     sleep_ms(50);
     CHECK(!atomic_load(&f.done), "the table flush waits while one of its pages is held in X");
-    bp_release_page(pool, fi, BP_LATCH_X, 1);
+    bp_release_page(pool, frame_idx, BP_LATCH_X, 1);
     for (int t = 0; t < 2000 && !atomic_load(&f.done); t++) sleep_ms(1);
     CHECK(atomic_load(&f.done) && f.rc == MYDB_OK, "it finishes once X is let go");
     pthread_join(tf, NULL);
@@ -1657,18 +1657,18 @@ static void test_flush_all_latched(void)
 
     /* every page of both tables changed and dirty: 0x11 for table 1,
      * 0x22 for table 2 */
-    int fi;
+    int frame_idx;
     for (uint32_t p = 1; p <= FT_PAGES; p++) {
         for (int t = 1; t <= 2; t++) {
-            uint8_t *page = bp_fetch_page(pool, t, p, BP_LATCH_X, BP_FETCH_READ, &fi);
+            uint8_t *page = bp_fetch_page(pool, t, p, BP_LATCH_X, BP_FETCH_READ, &frame_idx);
             memset(page + USER_RECORDS_OFFSET, t == 1 ? 0x11 : 0x22, 256);
-            bp_release_page(pool, fi, BP_LATCH_X, 1);
+            bp_release_page(pool, frame_idx, BP_LATCH_X, 1);
         }
     }
 
     /* page 1 of table 2 held in X and changed again: the flush waits for
      * it and writes the newer bytes */
-    uint8_t *held = bp_fetch_page(pool, 2, 1, BP_LATCH_X, BP_FETCH_READ, &fi);
+    uint8_t *held = bp_fetch_page(pool, 2, 1, BP_LATCH_X, BP_FETCH_READ, &frame_idx);
     memset(held + USER_RECORDS_OFFSET, 0x33, 256);
 
     AllFlush f = { .bp = pool };
@@ -1676,7 +1676,7 @@ static void test_flush_all_latched(void)
     pthread_create(&tf, NULL, all_flush_main, &f);
     sleep_ms(50);
     CHECK(!atomic_load(&f.done), "the flush waits while a dirty page is held in X");
-    bp_release_page(pool, fi, BP_LATCH_X, 1);
+    bp_release_page(pool, frame_idx, BP_LATCH_X, 1);
     for (int t = 0; t < 2000 && !atomic_load(&f.done); t++) sleep_ms(1);
     CHECK(atomic_load(&f.done) && f.rc == MYDB_OK, "it finishes once X is let go");
     pthread_join(tf, NULL);
@@ -1730,21 +1730,21 @@ static void test_evict_table_latched(void)
     BufferPool *pool = heap_pool();
     init_pool(pool, &dm, TABLE_ID);
 
-    int fi;
+    int frame_idx;
     for (uint32_t p = 1; p <= FT_PAGES; p++) {
-        uint8_t *page = bp_fetch_page(pool, TABLE_ID, p, BP_LATCH_X, BP_FETCH_READ, &fi);
+        uint8_t *page = bp_fetch_page(pool, TABLE_ID, p, BP_LATCH_X, BP_FETCH_READ, &frame_idx);
         memset(page + USER_RECORDS_OFFSET, 0x44, 256);
-        bp_release_page(pool, fi, BP_LATCH_X, 1);   /* dirty */
+        bp_release_page(pool, frame_idx, BP_LATCH_X, 1);   /* dirty */
     }
 
     /* page 3 in use: held in S */
-    bp_fetch_page(pool, TABLE_ID, 3, BP_LATCH_S, BP_FETCH_READ, &fi);
+    bp_fetch_page(pool, TABLE_ID, 3, BP_LATCH_S, BP_FETCH_READ, &frame_idx);
     CHECK(bp_evict_table(pool, TABLE_ID) == MYDB_ERR, "a page in use: evict reports it");
-    CHECK(count_valid(pool) == 1 && mydb_hash_table_find_frame(&pool->page_hash, TABLE_ID, 3) == fi,
+    CHECK(count_valid(pool) == 1 && mydb_hash_table_find_frame(&pool->page_hash, TABLE_ID, 3) == frame_idx,
           "only the page in use is left, still in the hash");
-    CHECK(bp_frame_has(&pool->keys[fi], BP_FRAME_DIRTY) && bp_frame_get_pin_count(&pool->keys[fi]) == 1,
+    CHECK(bp_frame_has(&pool->keys[frame_idx], BP_FRAME_DIRTY) && bp_frame_get_pin_count(&pool->keys[frame_idx]) == 1,
           "it is untouched: still dirty, only the user's pin");
-    bp_release_page(pool, fi, BP_LATCH_S, 0);
+    bp_release_page(pool, frame_idx, BP_LATCH_S, 0);
     CHECK(bp_evict_table(pool, TABLE_ID) == MYDB_OK && count_valid(pool) == 0,
           "once released, evict drops it too");
 
@@ -1794,11 +1794,11 @@ static void *evict_reader_main(void *arg)
     for (int i = 0; i < ET_OPS; i++) {
         r = r * 1103515245u + 12345u;
         uint32_t pno = 1 + (r >> 4) % ET_PAGES_2;
-        int fi;
-        uint8_t *p = bp_fetch_page(w->bp, 2, pno, BP_LATCH_S, BP_FETCH_READ, &fi);
+        int frame_idx;
+        uint8_t *p = bp_fetch_page(w->bp, 2, pno, BP_LATCH_S, BP_FETCH_READ, &frame_idx);
         if (!p) { atomic_fetch_add(w->failed, 1); continue; }
         if (stamp_of(p) != pno) atomic_fetch_add(w->wrong, 1);
-        bp_release_page(w->bp, fi, BP_LATCH_S, 0);
+        bp_release_page(w->bp, frame_idx, BP_LATCH_S, 0);
     }
     return NULL;
 }
@@ -1815,11 +1815,11 @@ static void *evictor_main(void *arg)
     Evictor *e = arg;
     while (!atomic_load(&e->stop)) {
         for (uint32_t p = 1; p <= ET_PAGES_1; p++) {
-            int fi;
-            uint8_t *page = bp_fetch_page(e->bp, 1, p, BP_LATCH_X, BP_FETCH_READ, &fi);
+            int frame_idx;
+            uint8_t *page = bp_fetch_page(e->bp, 1, p, BP_LATCH_X, BP_FETCH_READ, &frame_idx);
             if (!page) continue;
             if (stamp_of(page) != p) atomic_fetch_add(&e->wrong, 1);
-            bp_release_page(e->bp, fi, BP_LATCH_X, (p & 1));   /* half dirty */
+            bp_release_page(e->bp, frame_idx, BP_LATCH_X, (p & 1));   /* half dirty */
         }
         /* a reader's miss may hold one of these frames as its victim for
          * a moment: then that page stays and MYDB_ERR is returned */
