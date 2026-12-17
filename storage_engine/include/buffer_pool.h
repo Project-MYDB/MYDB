@@ -43,10 +43,10 @@
 /*
  * One cache frame is split over two arrays: frame i is keys[i] and
  * pages[i] (a third, dm[i], is gone: see "Files" above).
- * find_frame() and lru_claim_victim() read only the
+ * The page lookup and lru_claim_victim() read only the
  * keys, so a lookup walks a small packed array instead of jumping 16 KB
- * from one frame to the next (T-015). find_frame() now asks the page
- * hash (bp->page_hash) instead of walking the keys (T-017).
+ * from one frame to the next (T-015). The page lookup (find_and_pin) now
+ * asks the page hash (bp->page_hash) instead of walking the keys (T-017).
  */
 
 /*
@@ -197,6 +197,11 @@ int bp_release_page(BufferPool *bp, int frame_id, BPLatchMode mode, int dirty);
  * Flush a single dirty page to disk immediately.
  * Finds the file by the frame's table_id in `files` (it used to use a
  * DiskManager recorded for the frame, bp->dm[], at fetch/alloc time).
+ * Pins the frame and latches it in SX for the write, waiting for a
+ * thread that holds it in X or is writing it already, so the caller
+ * must hold no page latch (it could wait for itself). Returns MYDB_OK
+ * also when the page is not in the pool or not dirty; MYDB_ERR if the
+ * write fails (the page stays DIRTY).
  */
 int bp_flush_page(BufferPool *bp, int table_id, uint32_t page_no);
 

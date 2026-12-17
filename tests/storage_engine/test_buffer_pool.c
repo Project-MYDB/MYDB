@@ -1372,6 +1372,99 @@ static void test_dirty_victim_threads(void)
     free(pool);
 }
 
+/* ------------------------------------------------------------------ */
+/*  bp_flush_page under the latch: pinned, SX, waits for X and for      */
+/*  another writer.                                                     */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    BufferPool  *bp;
+    uint32_t     pno;
+    _Atomic int  done;   /* 1 once bp_flush_page returned */
+    int          rc;
+} OneFlush;
+
+static void *one_flush_main(void *arg)
+{
+    OneFlush *f = arg;
+    f->rc = bp_flush_page(f->bp, TABLE_ID, f->pno);
+    atomic_store(&f->done, 1);
+    return NULL;
+}
+
+static int flushed_within(OneFlush *f, long ms)
+{
+    for (long t = 0; t < ms; t++) { if (atomic_load(&f->done)) return 1; sleep_ms(1); }
+    return atomic_load(&f->done);
+}
+
+static void test_flush_page_latched(void)
+{
+    printf("\n[test_flush_page_latched]\n");
+    cleanup();
+
+    DiskManager dm;
+    disk_create(&dm, TEST_FILE);
+    uint32_t pno;
+    alloc_valid_page(&dm, &pno);
+
+    BufferPool *pool = heap_pool();
+    init_pool(pool, &dm, TABLE_ID);
+
+    /* X held and the page changed: the flush waits, and once X is let go
+     * (dirty) it writes the changed bytes, not the old ones */
+    int fi;
+    uint8_t *page = bp_fetch_page(pool, TABLE_ID, pno, BP_LATCH_X, BP_FETCH_READ, &fi);
+    BPFrameKey *k = &pool->keys[fi];
+    memset(page + USER_RECORDS_OFFSET, 0xAB, 256);
+
+    OneFlush a = { .bp = pool, .pno = pno };
+    pthread_t ta;
+    pthread_create(&ta, NULL, one_flush_main, &a);
+    sleep_ms(50);
+    CHECK(!atomic_load(&a.done), "the flush waits while X is held");
+    CHECK(bp_frame_get_pin_count(k) == 2, "the waiting flush holds a pin");
+    bp_release_page(pool, fi, BP_LATCH_X, 1);
+    CHECK(flushed_within(&a, 2000) && a.rc == MYDB_OK, "the flush finishes once X is let go");
+    pthread_join(ta, NULL);
+
+    uint8_t rbuf[PAGE_SIZE];
+    disk_read_page(&dm, pno, rbuf);
+    uint8_t want[256];
+    memset(want, 0xAB, sizeof(want));
+    CHECK(page_verify_checksum(rbuf) == MYDB_OK &&
+          memcmp(rbuf + USER_RECORDS_OFFSET, want, sizeof(want)) == 0,
+          "the change made under X is on disk, with a valid checksum");
+    CHECK(!bp_frame_has(k, BP_FRAME_DIRTY | BP_FRAME_IO_PROGRESS) &&
+          bp_frame_has(k, BP_FRAME_VALID | BP_FRAME_BYTES_VALID),
+          "the frame is clean, still holds the page, no write in progress");
+
+    /* another writer holds SX: the flush waits for it too; readers in S
+     * are not kept out */
+    page = bp_fetch_page(pool, TABLE_ID, pno, BP_LATCH_SX, BP_FETCH_READ, &fi);
+    OneFlush b = { .bp = pool, .pno = pno };
+    pthread_t tb;
+    pthread_create(&tb, NULL, one_flush_main, &b);
+    sleep_ms(50);
+    CHECK(!atomic_load(&b.done), "the flush waits while another thread holds SX");
+    OneFetch r = { .bp = pool, .pno = pno, .mode = BP_LATCH_S };
+    pthread_t tr;
+    pthread_create(&tr, NULL, one_fetch_main, &r);
+    CHECK(got_within(&r, 2000), "a reader still gets S meanwhile");
+    atomic_store(&r.go, 1);
+    pthread_join(tr, NULL);
+    bp_release_page(pool, fi, BP_LATCH_SX, 0);
+    CHECK(flushed_within(&b, 2000) && b.rc == MYDB_OK, "the flush finishes once SX is let go");
+    pthread_join(tb, NULL);
+
+    CHECK(bp_frame_get_pin_count(k) == 0 && atomic_load(&k->latch.readers) == 0 &&
+          atomic_load(&k->latch.writer) == 0, "all released: no pin, latch free");
+
+    disk_close(&dm);
+    destroy_pool(pool);
+    free(pool);
+}
+
 int main(void)
 {
     printf("=== test_buffer_pool ===\n");
@@ -1400,6 +1493,7 @@ int main(void)
     test_miss_threads();
     test_victim_write_fails();
     test_dirty_victim_threads();
+    test_flush_page_latched();
 
     printf("\nResults: %d/%d passed\n", tests_passed, tests_run);
     cleanup();

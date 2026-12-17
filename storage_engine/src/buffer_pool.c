@@ -66,23 +66,12 @@ static int lru_claim_victim(BufferPool *bp)
     return victim;
 }
 
-/* ------------------------------------------------------------------ */
-/*  Find a frame that holds (table_id, page_no). Returns -1 on miss.  */
-/*  A hash lookup of a few slots, not a walk over every frame (T-017). */
-/*  The buckets the lookup walks are held in S while it reads them;   */
-/*  the walk stops at the key (bp_hash_find_frame).                    */
-/* ------------------------------------------------------------------ */
-static int find_frame(BufferPool *bp, int table_id, uint32_t page_no)
-{
-    BPHashWalk w;
-    int fi = bp_hash_find_frame(&bp->page_hash, bp->hash_locks, table_id, page_no, &w);   /* -1 on miss */
-    bp_hash_walk_unlock(bp->hash_locks, &w);
-    return fi;
-}
-
 /*
  * Find (table_id, page_no) and pin its frame before the bucket locks are
- * let go (BP_LATCH_IMPLEMENTATION.pdf, section 14). While the buckets are
+ * let go (BP_LATCH_IMPLEMENTATION.pdf, section 14). The lookup is a hash
+ * lookup of a few slots, not a walk over every frame (T-017); the
+ * buckets it walks are held in S, and the walk stops at the key
+ * (bp_hash_find_frame). While the buckets are
  * held in S nobody can take them in X to remove the entry, so the frame
  * cannot be given to another page between the find and the pin; once
  * pinned it cannot be chosen as a victim. Returns the frame, or -1 on
@@ -279,18 +268,21 @@ typedef enum {
  * caller's table is possibly a different one, and its file would get the
  * victim's bytes. The victim is pinned once, by us.
  *
- * The latch is only tried, in S, never waited for: the thread may hold
+ * The latch is only tried, in SX, never waited for: the thread may hold
  * B+ tree latches on other pages, and two threads splitting pages can
  * each pick a page the other has latched as a victim; if they waited,
- * both would wait forever (PostgreSQL hit exactly this). S is enough,
+ * both would wait forever (PostgreSQL hit exactly this). SX is enough,
  * because every change needs X, so the page cannot change while it is
- * written, and readers can go on reading. That relies on the checksum
- * bytes being touched only here (page_set_checksum), not by
- * page_read_header / page_write_header. IO_PROGRESS, set with a CAS only
- * if it was not set, makes sure only one of several S holders writes it.
+ * written, and readers in S can go on reading. That relies on the
+ * checksum bytes being touched only here (page_set_checksum), not by
+ * page_read_header / page_write_header. Every page write (this one and
+ * bp_flush_page) holds SX, and SX keeps out every other SX and X, so
+ * only one thread writes a page at a time: if another is writing it,
+ * try_lock fails and we pick another victim. IO_PROGRESS is still set
+ * while we write, so the victim search skips the frame.
  *
  * On success DIRTY and IO_PROGRESS are cleared in one fetch_and; nobody
- * can have changed the page meanwhile, since we held S. After S is let
+ * can have changed the page meanwhile, since we held SX. After SX is let
  * go another thread may pin or dirty the page again before
  * leave_old_page takes its bucket locks; leave_old_page's recheck
  * catches that, and the write was still useful. On failure DIRTY stays.
@@ -300,19 +292,15 @@ static VictimWrite write_dirty_victim(BufferPool *bp, int fi)
     BPFrameKey *k = &bp->keys[fi];
     if (!bp_frame_has(k, BP_FRAME_VALID | BP_FRAME_DIRTY)) return VICTIM_READY;
 
-    if (!bp_latch_try_lock(&k->latch, BP_LATCH_S)) return VICTIM_BUSY;
+    if (!bp_latch_try_lock(&k->latch, BP_LATCH_SX)) return VICTIM_BUSY;
 
-    uint64_t st = atomic_load_explicit(&k->state, memory_order_relaxed);
-    do {
-        if (st & BP_FRAME_IO_PROGRESS) {          /* another thread writes it */
-            bp_latch_unlock(&k->latch, BP_LATCH_S);
-            return VICTIM_BUSY;
-        }
-    } while (!atomic_compare_exchange_weak_explicit(&k->state, &st, st | BP_FRAME_IO_PROGRESS,
-                                                    memory_order_acquire, memory_order_relaxed));
+    /* IO_PROGRESS is only set under X or SX, so nobody else has it set
+     * now; set it for the victim search */
+    uint64_t st = atomic_fetch_or_explicit(&k->state, BP_FRAME_IO_PROGRESS, memory_order_acquire);
+    assert(!(st & BP_FRAME_IO_PROGRESS));
     if (!(st & BP_FRAME_DIRTY)) {                 /* written by someone else meanwhile */
         atomic_fetch_and_explicit(&k->state, ~BP_FRAME_IO_PROGRESS, memory_order_release);
-        bp_latch_unlock(&k->latch, BP_LATCH_S);
+        bp_latch_unlock(&k->latch, BP_LATCH_SX);
         return VICTIM_READY;
     }
 
@@ -328,7 +316,7 @@ static VictimWrite write_dirty_victim(BufferPool *bp, int fi)
     } else {
         atomic_fetch_and_explicit(&k->state, ~BP_FRAME_IO_PROGRESS, memory_order_release);
     }
-    bp_latch_unlock(&k->latch, BP_LATCH_S);
+    bp_latch_unlock(&k->latch, BP_LATCH_SX);
     return (rc == MYDB_OK) ? VICTIM_READY : VICTIM_WRITE_FAILED;
 }
 
@@ -461,8 +449,8 @@ int bp_init(BufferPool *bp, const MydbHashTable *files)
      * Initialise LRU list back to front: head N-1, N-2, ..., tail 0.
      * lru_claim_victim() takes frames from the tail of this list, so new
      * pages land in frame 0, 1, 2, ... in order. This mattered when
-     * find_frame() walked from frame 0: a lookup then only walked the
-     * frames in use instead of every empty frame first (T-014). find_frame()
+     * the page lookup walked from frame 0: a lookup then only walked the
+     * frames in use instead of every empty frame first (T-014). The lookup
      * is a hash lookup now (T-017); the fill order is kept, it costs nothing.
      */
     if (mydb_lru_list_init(&bp->lru, BUFFER_POOL_SIZE) != MYDB_OK) {
@@ -604,18 +592,35 @@ int bp_release_page(BufferPool *bp, int frame_id, BPLatchMode mode, int dirty)
     return MYDB_OK;
 }
 
+/*
+ * Pinned, so no miss takes the frame as a victim while we write it.
+ * Latched SX, waiting: the page cannot change while it is written (every
+ * change needs X), readers in S go on, and a thread already writing the
+ * page (a dirty victim, another flush) holds SX too, so we sleep until it
+ * is done. Waiting is safe here because the caller holds no page latch
+ * (buffer_pool.h). DIRTY is checked only once SX is held: the other
+ * writer may have cleaned the page meanwhile, and while we hold SX
+ * nobody can dirty it again.
+ */
 int bp_flush_page(BufferPool *bp, int table_id, uint32_t page_no)
 {
-    int fi = find_frame(bp, table_id, page_no);
-    if (fi < 0) return MYDB_OK; /* not in cache — nothing to flush */
+    int frame_idx = find_and_pin(bp, table_id, page_no);
+    if (frame_idx < 0) return MYDB_OK; /* not in cache — nothing to flush */
 
-    BPFrameKey *k = &bp->keys[fi];
+    BPFrameKey *k = &bp->keys[frame_idx];
+    bp_latch_lock(&k->latch, BP_LATCH_SX);
+
+    int rc = MYDB_OK;
     if (bp_frame_has(k, BP_FRAME_DIRTY)) {
-        if (write_frame(bp, fi) != MYDB_OK)
-            return MYDB_ERR;
-        bp_mark_clean(k);
+        atomic_fetch_or_explicit(&k->state, BP_FRAME_IO_PROGRESS, memory_order_acquire);
+        rc = write_frame(bp, frame_idx);
+        if (rc == MYDB_OK) bp_mark_clean(k);   /* on failure DIRTY stays */
+        atomic_fetch_and_explicit(&k->state, ~BP_FRAME_IO_PROGRESS, memory_order_release);
     }
-    return MYDB_OK;
+
+    bp_latch_unlock(&k->latch, BP_LATCH_SX);
+    unpin_frame(k);
+    return rc;
 }
 
 int bp_flush_table(BufferPool *bp, int table_id)
