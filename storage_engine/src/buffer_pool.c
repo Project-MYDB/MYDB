@@ -677,19 +677,56 @@ int bp_flush_table(BufferPool *bp, int table_id)
     return rc;
 }
 
-int bp_flush_dirty_all(BufferPool *bp)
+/*
+ * Every dirty page in the pool: its table into tables[] and its page
+ * number into pages[] (each with room for BUFFER_POOL_SIZE); returns how
+ * many. Every bucket lock is held in S while the keys are
+ * read. A frame's identity is written only by a thread that holds the
+ * bucket of that page in X (clear_frame_key, set_frame_key), so no such
+ * write runs during the scan and each (table_id, page_no) read is whole.
+ * A frame between two pages has VALID clear and is skipped. Nothing is
+ * pinned: bp_flush_page finds each page again through the hash.
+ */
+static int dirty_pages_all(BufferPool *bp, int32_t *tables, uint32_t *pages)
 {
-    int rc = MYDB_OK;
+    int n = 0;
+    bp_hash_lock_all_s(&bp->page_hash, bp->hash_locks);
     for (int i = 0; i < BUFFER_POOL_SIZE; i++) {
         BPFrameKey *k = &bp->keys[i];
         if (!bp_frame_has(k, BP_FRAME_VALID | BP_FRAME_DIRTY)) continue;
-
-        if (write_frame_page(bp, i) != MYDB_OK) {
-            rc = MYDB_ERR;
-            continue;
-        }
-        bp_mark_clean(k);
+        tables[n] = k->table_id;
+        pages[n]  = k->page_no;
+        n++;
     }
+    bp_hash_unlock_all_s(&bp->page_hash, bp->hash_locks);
+    return n;
+}
+
+/*
+ * Two passes, as in bp_flush_table: the dirty pages are listed under the
+ * bucket locks, then each is flushed with bp_flush_page (pin, SX, write),
+ * since no latch is waited for while bucket locks are held. Every page is
+ * tried even if one write fails; those stay DIRTY for a later flush. A
+ * page dirtied after the first pass is not written.
+ */
+int bp_flush_dirty_all(BufferPool *bp)
+{
+    int32_t  *tables = malloc(BUFFER_POOL_SIZE * sizeof(*tables));
+    uint32_t *pages  = malloc(BUFFER_POOL_SIZE * sizeof(*pages));
+    if (!tables || !pages) {
+        free(tables);
+        free(pages);
+        return MYDB_ERR;
+    }
+    int n = dirty_pages_all(bp, tables, pages);
+
+    int rc = MYDB_OK;
+    for (int i = 0; i < n; i++)
+        if (bp_flush_page(bp, tables[i], pages[i]) != MYDB_OK)
+            rc = MYDB_ERR;
+
+    free(tables);
+    free(pages);
     return rc;
 }
 

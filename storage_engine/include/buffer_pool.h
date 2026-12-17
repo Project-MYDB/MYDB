@@ -214,7 +214,11 @@ int bp_flush_table(BufferPool *bp, int table_id);
 
 /* Flush every dirty page in the pool regardless of table_id.
  * Used on schema switch: makes old schema's pages durable without
- * closing any DiskManager or tearing down the storage runtime. */
+ * closing any DiskManager or tearing down the storage runtime.
+ * Each page is written as bp_flush_page writes it, so the caller must
+ * hold no page latch. Pages dirtied while it runs may be left dirty.
+ * MYDB_ERR if any write failed (those pages stay DIRTY), or if the page
+ * list could not be allocated. */
 int bp_flush_dirty_all(BufferPool *bp);
 
 /*

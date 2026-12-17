@@ -1311,27 +1311,35 @@ static void *dirty_worker_main(void *arg)
  * disk: it must hold exactly its owner's last version. A victim written
  * without its latch can lose a change (its DIRTY cleared over a newer
  * change) or put half a change on disk. Run under TSan too.
- * With with_flusher, one more thread calls bp_flush_table over and over
- * meanwhile, so table flushes race the victim writes and the changes.
+ * With a flusher, one more thread calls bp_flush_table (FLUSHER_TABLE)
+ * or bp_flush_dirty_all (FLUSHER_ALL) over and over meanwhile, so the
+ * flushes race the victim writes and the changes.
  */
+#define FLUSHER_NONE  0
+#define FLUSHER_TABLE 1
+#define FLUSHER_ALL   2
+
 typedef struct {
     BufferPool  *bp;
+    int          kind;     /* FLUSHER_TABLE or FLUSHER_ALL */
     _Atomic int  stop;
     _Atomic long failed;
     long         rounds;
-} TableFlusher;
+} Flusher;
 
-static void *table_flusher_main(void *arg)
+static void *flusher_main(void *arg)
 {
-    TableFlusher *f = arg;
+    Flusher *f = arg;
     while (!atomic_load(&f->stop)) {
-        if (bp_flush_table(f->bp, TABLE_ID) != MYDB_OK) atomic_fetch_add(&f->failed, 1);
+        int rc = (f->kind == FLUSHER_ALL) ? bp_flush_dirty_all(f->bp)
+                                          : bp_flush_table(f->bp, TABLE_ID);
+        if (rc != MYDB_OK) atomic_fetch_add(&f->failed, 1);
         f->rounds++;
     }
     return NULL;
 }
 
-static void run_dirty_threads(int with_flusher)
+static void run_dirty_threads(int flusher)
 {
     cleanup();
 
@@ -1355,15 +1363,15 @@ static void run_dirty_threads(int with_flusher)
                                .torn = &torn, .failed = &failed };
         pthread_create(&t[i], NULL, dirty_worker_main, &wk[i]);
     }
-    TableFlusher fl = { .bp = pool };
+    Flusher fl = { .bp = pool, .kind = flusher };
     pthread_t tfl;
-    if (with_flusher) pthread_create(&tfl, NULL, table_flusher_main, &fl);
+    if (flusher != FLUSHER_NONE) pthread_create(&tfl, NULL, flusher_main, &fl);
     for (int i = 0; i < DV_THREADS; i++) pthread_join(t[i], NULL);
-    if (with_flusher) {
+    if (flusher != FLUSHER_NONE) {
         atomic_store(&fl.stop, 1);
         pthread_join(tfl, NULL);
-        printf("  (table flushes run meanwhile: %ld)\n", fl.rounds);
-        CHECK(atomic_load(&fl.failed) == 0, "every table flush succeeded");
+        printf("  (flushes run meanwhile: %ld)\n", fl.rounds);
+        CHECK(atomic_load(&fl.failed) == 0, "every flush succeeded");
     }
 
     CHECK(atomic_load(&failed) == 0, "every fetch succeeded");
@@ -1402,13 +1410,19 @@ static void run_dirty_threads(int with_flusher)
 static void test_dirty_victim_threads(void)
 {
     printf("\n[test_dirty_victim_threads]\n");
-    run_dirty_threads(0);
+    run_dirty_threads(FLUSHER_NONE);
 }
 
 static void test_dirty_threads_with_flusher(void)
 {
     printf("\n[test_dirty_threads_with_flusher]\n");
-    run_dirty_threads(1);
+    run_dirty_threads(FLUSHER_TABLE);
+}
+
+static void test_dirty_threads_with_flush_all(void)
+{
+    printf("\n[test_dirty_threads_with_flush_all]\n");
+    run_dirty_threads(FLUSHER_ALL);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1603,6 +1617,99 @@ static void test_flush_table_latched(void)
     unlink(path_a); unlink(path_b);
 }
 
+/* ------------------------------------------------------------------ */
+/*  bp_flush_dirty_all: every dirty page listed under the bucket locks, */
+/*  each then flushed like bp_flush_page.                               */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    BufferPool  *bp;
+    _Atomic int  done;
+    int          rc;
+} AllFlush;
+
+static void *all_flush_main(void *arg)
+{
+    AllFlush *f = arg;
+    f->rc = bp_flush_dirty_all(f->bp);
+    atomic_store(&f->done, 1);
+    return NULL;
+}
+
+static void test_flush_all_latched(void)
+{
+    printf("\n[test_flush_all_latched]\n");
+    const char *path_a = "/tmp/mydb_test_bp_a.mydb";
+    const char *path_b = "/tmp/mydb_test_bp_b.mydb";
+    unlink(path_a); unlink(path_b);
+
+    DiskManager dm_a, dm_b;
+    disk_create(&dm_a, path_a);
+    disk_create(&dm_b, path_b);
+    uint32_t pno;
+    for (int i = 0; i < FT_PAGES; i++) { alloc_valid_page(&dm_a, &pno); alloc_valid_page(&dm_b, &pno); }
+
+    BufferPool *pool = heap_pool();
+    mydb_hash_table_init(&files, 6);
+    mydb_hash_table_add_ptr(&files, 1, 0, &dm_a);
+    mydb_hash_table_add_ptr(&files, 2, 0, &dm_b);
+    bp_init(pool, &files);
+
+    /* every page of both tables changed and dirty: 0x11 for table 1,
+     * 0x22 for table 2 */
+    int fi;
+    for (uint32_t p = 1; p <= FT_PAGES; p++) {
+        for (int t = 1; t <= 2; t++) {
+            uint8_t *page = bp_fetch_page(pool, t, p, BP_LATCH_X, BP_FETCH_READ, &fi);
+            memset(page + USER_RECORDS_OFFSET, t == 1 ? 0x11 : 0x22, 256);
+            bp_release_page(pool, fi, BP_LATCH_X, 1);
+        }
+    }
+
+    /* page 1 of table 2 held in X and changed again: the flush waits for
+     * it and writes the newer bytes */
+    uint8_t *held = bp_fetch_page(pool, 2, 1, BP_LATCH_X, BP_FETCH_READ, &fi);
+    memset(held + USER_RECORDS_OFFSET, 0x33, 256);
+
+    AllFlush f = { .bp = pool };
+    pthread_t tf;
+    pthread_create(&tf, NULL, all_flush_main, &f);
+    sleep_ms(50);
+    CHECK(!atomic_load(&f.done), "the flush waits while a dirty page is held in X");
+    bp_release_page(pool, fi, BP_LATCH_X, 1);
+    for (int t = 0; t < 2000 && !atomic_load(&f.done); t++) sleep_ms(1);
+    CHECK(atomic_load(&f.done) && f.rc == MYDB_OK, "it finishes once X is let go");
+    pthread_join(tf, NULL);
+
+    /* each page in its own table's file, with its last change */
+    int bad = 0;
+    uint8_t buf[PAGE_SIZE], want[256];
+    for (uint32_t p = 1; p <= FT_PAGES; p++) {
+        for (int t = 1; t <= 2; t++) {
+            memset(want, t == 1 ? 0x11 : (p == 1 ? 0x33 : 0x22), sizeof(want));
+            disk_read_page(t == 1 ? &dm_a : &dm_b, p, buf);
+            if (page_verify_checksum(buf) != MYDB_OK ||
+                memcmp(buf + USER_RECORDS_OFFSET, want, sizeof(want)) != 0) bad++;
+        }
+    }
+    CHECK(bad == 0, "every page of both tables is in its own file with its last change");
+
+    int dirty = 0, left = 0;
+    for (int i = 0; i < BUFFER_POOL_SIZE; i++) {
+        BPFrameKey *k = &pool->keys[i];
+        if (bp_frame_has(k, BP_FRAME_DIRTY)) dirty++;
+        if (bp_frame_get_pin_count(k) != 0 || bp_frame_has(k, BP_FRAME_IO_PROGRESS) ||
+            atomic_load(&k->latch.readers) != 0 || atomic_load(&k->latch.writer) != 0) left++;
+    }
+    CHECK(dirty == 0, "no dirty page left");
+    CHECK(left == 0, "no pin, write in progress or latch left");
+
+    destroy_pool(pool);
+    free(pool);
+    disk_close(&dm_a); disk_close(&dm_b);
+    unlink(path_a); unlink(path_b);
+}
+
 int main(void)
 {
     printf("=== test_buffer_pool ===\n");
@@ -1634,6 +1741,8 @@ int main(void)
     test_flush_page_latched();
     test_flush_table_latched();
     test_dirty_threads_with_flusher();
+    test_flush_all_latched();
+    test_dirty_threads_with_flush_all();
 
     printf("\nResults: %d/%d passed\n", tests_passed, tests_run);
     cleanup();
