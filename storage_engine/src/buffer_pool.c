@@ -623,8 +623,45 @@ int bp_flush_page(BufferPool *bp, int table_id, uint32_t page_no)
     return rc;
 }
 
+/*
+ * The page numbers of table_id's dirty pages, into pages[] (room for
+ * BUFFER_POOL_SIZE); returns how many. Every bucket lock is held in S
+ * while the keys are read: a frame's page identity only changes under
+ * the X lock of the bucket holding that page (leave_old_page,
+ * take_new_page), so the identities read here are whole and current. A
+ * frame between two pages has VALID clear and is skipped. Nothing is
+ * pinned: by the time the caller flushes a page it may have been
+ * written by a victim or left the pool, and bp_flush_page handles both.
+ */
+static int dirty_pages_of_table(BufferPool *bp, int table_id, uint32_t *pages)
+{
+    int n = 0;
+    bp_hash_lock_all_s(&bp->page_hash, bp->hash_locks);
+    for (int i = 0; i < BUFFER_POOL_SIZE; i++) {
+        BPFrameKey *k = &bp->keys[i];
+        if (!bp_frame_has(k, BP_FRAME_VALID | BP_FRAME_DIRTY)) continue;
+        if (k->table_id != table_id) continue;
+        pages[n++] = k->page_no;
+    }
+    bp_hash_unlock_all_s(&bp->page_hash, bp->hash_locks);
+    return n;
+}
+
+/*
+ * Two passes: read the dirty pages' numbers under the bucket locks, then
+ * flush each with bp_flush_page (pin, SX, write). The flush cannot happen
+ * in the first pass, because a latch is never waited for while bucket
+ * locks are held. Not pinning in the first pass also means a big table
+ * never has every frame pinned at once, which would make misses fail.
+ * A page dirtied after the first pass is not written: the caller flushes
+ * the changes it made before the call.
+ */
 int bp_flush_table(BufferPool *bp, int table_id)
 {
+    uint32_t *pages = malloc(BUFFER_POOL_SIZE * sizeof(*pages));
+    if (!pages) return MYDB_ERR;
+    int n = dirty_pages_of_table(bp, table_id, pages);
+
     /*
      * Try to flush every dirty page belonging to this table even if one
      * write fails. Returning early on the first failure would leave the
@@ -632,19 +669,11 @@ int bp_flush_table(BufferPool *bp, int table_id)
      * (e.g., trx_commit) treats the table as half-flushed.
      */
     int rc = MYDB_OK;
-    for (int i = 0; i < BUFFER_POOL_SIZE; i++) {
-        BPFrameKey *k = &bp->keys[i];
-        if (!bp_frame_has(k, BP_FRAME_VALID)) continue;
-        if (k->table_id != table_id) continue;
-        if (!bp_frame_has(k, BP_FRAME_DIRTY)) continue;
+    for (int i = 0; i < n; i++)
+        if (bp_flush_page(bp, table_id, pages[i]) != MYDB_OK)
+            rc = MYDB_ERR;   /* DIRTY stays set so a later flush can retry this page */
 
-        if (write_frame(bp, i) != MYDB_OK) {
-            rc = MYDB_ERR;
-            /* leave DIRTY set so a later flush can retry this page */
-            continue;
-        }
-        bp_mark_clean(k);
-    }
+    free(pages);
     return rc;
 }
 

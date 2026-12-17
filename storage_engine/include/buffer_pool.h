@@ -205,7 +205,11 @@ int bp_release_page(BufferPool *bp, int frame_id, BPLatchMode mode, int dirty);
  */
 int bp_flush_page(BufferPool *bp, int table_id, uint32_t page_no);
 
-/* Flush all dirty pages belonging to table_id (file found in `files`). */
+/* Flush all dirty pages belonging to table_id (file found in `files`).
+ * Each page is written as bp_flush_page writes it, so the same rule
+ * holds: the caller must hold no page latch. Pages dirtied while it
+ * runs may be left dirty. MYDB_ERR if any write failed (those pages
+ * stay DIRTY), or if the page list could not be allocated. */
 int bp_flush_table(BufferPool *bp, int table_id);
 
 /* Flush every dirty page in the pool regardless of table_id.
