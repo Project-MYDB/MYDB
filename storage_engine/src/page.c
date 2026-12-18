@@ -35,7 +35,8 @@ void rec_hdr_decode(const uint8_t *src, RecordHeader *rh)
 /*  byte-by-byte writes so the layout is endian-independent.          */
 /*                                                                    */
 /*  Offsets within the 38-byte header:                                */
-/*    0  : checksum      (4B)                                         */
+/*    0  : checksum      (4B), not read or written here: see the     */
+/*         comment above PageHeader in page.h                        */
 /*    4  : page_no       (4B)                                         */
 /*    8  : prev_page     (4B)                                         */
 /*    12 : next_page     (4B)                                         */
@@ -92,7 +93,6 @@ static uint16_t get16(const uint8_t *src)
 
 void page_read_header(const uint8_t *page, PageHeader *hdr)
 {
-    hdr->checksum       = get32(page +  0);
     hdr->page_no        = get32(page +  4);
     hdr->prev_page      = get32(page +  8);
     hdr->next_page      = get32(page + 12);
@@ -106,7 +106,6 @@ void page_read_header(const uint8_t *page, PageHeader *hdr)
 
 void page_write_header(uint8_t *page, const PageHeader *hdr)
 {
-    put32(page +  0, hdr->checksum);
     put32(page +  4, hdr->page_no);
     put32(page +  8, hdr->prev_page);
     put32(page + 12, hdr->next_page);

@@ -369,10 +369,11 @@ static int search_matches_linear(int key, int want_found)
     if (btree_search(&bt, &kv, &r) != MYDB_OK) return 0;
     if (r.found != want_found) return 0;
 
-    uint8_t *page = bp_fetch_page(&bp, TABLE_ID, r.page_no);
+    int fi_page;
+    uint8_t *page = bp_fetch_page(&bp, TABLE_ID, r.page_no, BP_LATCH_S, BP_FETCH_READ, &fi_page);
     if (!page) return 0;
     int ok = (r.slot_no == linear_first_slot(page, key));
-    bp_unpin_page(&bp, TABLE_ID, r.page_no, 0);
+    bp_release_page(&bp, fi_page, BP_LATCH_S, 0);
     return ok;
 }
 
@@ -469,12 +470,13 @@ static int sec_insert(int key, int pk)
 /* Key and PK of the entry a search result points to; 0 if none there. */
 static int entry_at(BTreeSearchResult r, int *key, int *pk)
 {
-    uint8_t *page = bp_fetch_page(&bp, TABLE_ID, r.page_no);
+    int fi_page;
+    uint8_t *page = bp_fetch_page(&bp, TABLE_ID, r.page_no, BP_LATCH_S, BP_FETCH_READ, &fi_page);
     if (!page) return 0;
     uint16_t doff, dsz;
     int ok = (page_get_record(page, r.slot_no, &doff, &dsz) == MYDB_OK);
     if (ok) { *key = sec_key(page + doff); *pk = sec_pk(page + doff); }
-    bp_unpin_page(&bp, TABLE_ID, r.page_no, 0);
+    bp_release_page(&bp, fi_page, BP_LATCH_S, 0);
     return ok;
 }
 
@@ -594,17 +596,19 @@ static void test_duplicates_span_leaves(void)
 /* Free bytes on page pno (pinned and unpinned here). */
 static uint16_t free_bytes(uint32_t pno)
 {
-    uint8_t *p = bp_fetch_page(&bp, TABLE_ID, pno);
+    int fi_p;
+    uint8_t *p = bp_fetch_page(&bp, TABLE_ID, pno, BP_LATCH_S, BP_FETCH_READ, &fi_p);
     uint16_t f = p ? page_free_space(p) : PAGE_SIZE;
-    if (p) bp_unpin_page(&bp, TABLE_ID, pno, 0);
+    if (p) bp_release_page(&bp, fi_p, BP_LATCH_S, 0);
     return f;
 }
 
 static PageHeader header_of(uint32_t pno)
 {
     PageHeader h; memset(&h, 0, sizeof(h));
-    uint8_t *p = bp_fetch_page(&bp, TABLE_ID, pno);
-    if (p) { page_read_header(p, &h); bp_unpin_page(&bp, TABLE_ID, pno, 0); }
+    int fi_p;
+    uint8_t *p = bp_fetch_page(&bp, TABLE_ID, pno, BP_LATCH_S, BP_FETCH_READ, &fi_p);
+    if (p) { page_read_header(p, &h); bp_release_page(&bp, fi_p, BP_LATCH_S, 0); }
     return h;
 }
 
@@ -652,7 +656,8 @@ static void test_ascending_fills_pages(void)
 
     /* Level below the root: the root's leftmost child, then one child
      * per root record. All are internal pages. */
-    uint8_t *root = bp_fetch_page(&bp, TABLE_ID, bt.root_page_no);
+    int fi_root;
+    uint8_t *root = bp_fetch_page(&bp, TABLE_ID, bt.root_page_no, BP_LATCH_S, BP_FETCH_READ, &fi_root);
     uint32_t mids[64]; int n_mid = 0;
     if (root) {
         PageHeader rh; page_read_header(root, &rh);
@@ -665,7 +670,7 @@ static void test_ascending_fills_pages(void)
             mids[n_mid++] = ((uint32_t)c[0] << 24) | ((uint32_t)c[1] << 16) |
                             ((uint32_t)c[2] << 8)  | c[3];
         }
-        bp_unpin_page(&bp, TABLE_ID, bt.root_page_no, 0);
+        bp_release_page(&bp, fi_root, BP_LATCH_S, 0);
     }
     int mid_half_empty = 0;
     for (int i = 0; i < n_mid - 1; i++)

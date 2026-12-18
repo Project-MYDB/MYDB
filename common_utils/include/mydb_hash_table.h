@@ -32,7 +32,7 @@
  * the slots empty (at least twice as many slots as it ever has entries),
  * so a lookup stops after 1.5 slots on average for a hit and 2.5 for a
  * miss, and every walk meets an empty slot. The buffer pool uses
- * 2^13 = 8192 slots for its 1024 frames: 8192 x 16 B = 128 KB, with a
+ * 2^14 = 16384 slots for its 4096 frames: 16384 x 16 B = 256 KB, with a
  * static_assert in buffer_pool.h. A power of two, so the slot is picked
  * with a shift, not a division.
  *

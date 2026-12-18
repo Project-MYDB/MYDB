@@ -30,8 +30,17 @@
 /* ------------------------------------------------------------------ */
 /*  Page header — 38 bytes at offset 0                                 */
 /* ------------------------------------------------------------------ */
+/*
+ * Bytes 0..3 of the header hold the page's CRC-32C checksum over bytes
+ * [4 .. PAGE_SIZE-9], but it is not a PageHeader field: only
+ * page_set_checksum (the buffer pool, just before a write) and
+ * page_verify_checksum (just after a read) touch those bytes. The buffer
+ * pool writes a page while other threads may hold it in S
+ * (BP_LATCH_IMPLEMENTATION.pdf, section 16), so a reader's
+ * page_read_header must never read the bytes the writer is changing, and
+ * no caller used the field.
+ */
 typedef struct {
-    uint32_t checksum;       /* CRC-32C checksum over bytes [4 .. PAGE_SIZE-9] */
     uint32_t page_no;        /* this page's number in the file */
     uint32_t prev_page;      /* previous leaf page (doubly-linked leaf chain) */
     uint32_t next_page;      /* next leaf page */

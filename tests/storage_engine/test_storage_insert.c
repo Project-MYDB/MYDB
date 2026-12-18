@@ -296,7 +296,9 @@ static void test_varchar_padding_is_zero(void)
           memcmp(got->cols[1].v.varchar_val.data, "ali", 3) == 0, "the row reads back");
 
     int zeros = 0;
-    uint8_t *page = got ? bp_fetch_page(&se->bp, (int)rel.table_id, got->rid.page_no) : NULL;
+    int fi_page = -1;
+    uint8_t *page = got ? bp_fetch_page(&se->bp, (int)rel.table_id, got->rid.page_no,
+                                        BP_LATCH_S, BP_FETCH_READ, &fi_page) : NULL;
     if (page) {
         uint16_t off, sz;
         if (page_get_record(page, got->rid.slot_no, &off, &sz) == MYDB_OK) {
@@ -307,7 +309,7 @@ static void test_varchar_padding_is_zero(void)
             for (int i = 2 + 3; i < 2 + 150; i++)
                 if (name[i] != 0) zeros = 0;
         }
-        bp_unpin_page(&se->bp, (int)rel.table_id, got->rid.page_no, 0);
+        bp_release_page(&se->bp, fi_page, BP_LATCH_S, 0);
     }
     CHECK(zeros, "the 147 bytes after 'ali' are all zeros");
 
