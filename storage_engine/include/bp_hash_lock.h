@@ -1,7 +1,6 @@
 #ifndef BP_HASH_LOCK_H
 #define BP_HASH_LOCK_H
 
-#include <sched.h>
 #include <stdalign.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -27,68 +26,84 @@
 #define BP_HASH_LOCK_WRITER  (1u << 31)               /* bits 0..30: S holders */
 
 /*
- * One bucket lock: one 32-bit word on its own cache line. Bits 0..30
- * count S holders, bit 31 marks a writer. S adds 1 with a CAS, only while
- * bit 31 is clear. X first claims bit 31 with a CAS, which stops other
- * writers and new readers, then spins until the readers already inside
- * have left and the word is exactly the writer bit. Releasing X stores 0,
- * which is safe because nobody else can change the word then. A writer
- * that has set bit 31 cannot be starved by a stream of new readers.
+ * One bucket lock, on its own cache line: two 32-bit words, built like
+ * the frame latch (bp_latch.h, after MariaDB's ssux_lock_impl), with S
+ * and X only. Chosen by the lock study
+ * (Studies/BufferPool/benchmarks/hash_lock_bench/lock_study, variant L5).
  *
- * No futex: a bucket lock is held only for a few slot reads or writes,
- * never across I/O or a latch wait. Waiting spins with cpu_relax() for
- * about 100 rounds, then calls sched_yield(), so if the holder was
- * descheduled the waiters give it the CPU back.
+ *   word    bits 0..30 count S holders, bit 31 (BP_HASH_LOCK_WRITER)
+ *           marks a writer that holds the lock or waits for it. Only the
+ *           holder of `writer` sets bit 31.
+ *   writer  a futex mutex: 0 free, 1 held, 2 held and maybe sleepers.
+ *           X holds it, so at most one thread is X or waiting for X.
+ *
+ * S adds 1 to word with one fetch_add. If bit 31 was clear it is in; if
+ * not, it takes the 1 back out and waits (bp_hash_lock_s_wait). A
+ * fetch_add never has to retry, so readers of a hot bucket do not fail
+ * against each other the way a CAS loop does. X takes `writer`, adds
+ * bit 31, which stops new readers, then waits until the readers already
+ * inside have left and word is exactly bit 31. A writer that has set
+ * bit 31 cannot be starved by a stream of new readers. Releasing X
+ * subtracts bit 31 rather than storing 0, because a reader backing out
+ * may have its 1 in the word at that moment.
+ *
+ * Waiting spins a little, then sleeps on a futex (bp_hash_lock.c). A
+ * bucket is held only for a few slot reads, never across I/O or a latch
+ * wait, so the wait is usually over within the spin; the futex is for a
+ * holder that was descheduled, where spinning or sched_yield() would
+ * only take CPU away from it.
  */
 typedef struct BPHashLock {
-    alignas(64) _Atomic uint32_t word;   /* own cache line */
+    alignas(64) _Atomic uint32_t word;   /* S holders + BP_HASH_LOCK_WRITER */
+    _Atomic uint32_t writer;             /* futex mutex held by X           */
 } BPHashLock;
 
-static inline void bp_hash_wait(int spins)
+void bp_hash_lock_init(BPHashLock *l);
+
+/* The waiting parts, in bp_hash_lock.c. seen: the word as the failed
+ * fetch_add found it. */
+void bp_hash_lock_s_wait(BPHashLock *l, uint32_t seen);
+void bp_hash_lock_x_wait(BPHashLock *l);
+void bp_hash_writer_wait(BPHashLock *l);
+void bp_hash_wake(_Atomic uint32_t *addr);
+
+/* An S holder leaving, or a reader backing out: the last one out before
+ * a waiting writer wakes it. */
+static inline void bp_hash_unlock_s(BPHashLock *l)
 {
-    if (spins < 100) cpu_relax();        /* holder is probably running */
-    else             sched_yield();      /* holder may be descheduled  */
+    if (atomic_fetch_sub_explicit(&l->word, 1, memory_order_release) ==
+        BP_HASH_LOCK_WRITER + 1)
+        bp_hash_wake(&l->word);
 }
 
 /* S: enter only while no writer holds or wants the lock */
 static inline void bp_hash_lock_s(BPHashLock *l)
 {
-    for (int spins = 0; ; spins++) {
-        uint32_t w = atomic_load_explicit(&l->word, memory_order_relaxed);
-        if (!(w & BP_HASH_LOCK_WRITER) &&
-            atomic_compare_exchange_weak_explicit(&l->word, &w, w + 1,
-                memory_order_acquire, memory_order_relaxed))
-            return;
-        bp_hash_wait(spins);
-    }
+    uint32_t w = atomic_fetch_add_explicit(&l->word, 1, memory_order_acquire);
+    if (!(w & BP_HASH_LOCK_WRITER)) return;
+    bp_hash_unlock_s(l);                 /* back out */
+    bp_hash_lock_s_wait(l, w);
 }
 
-static inline void bp_hash_unlock_s(BPHashLock *l)
-{
-    atomic_fetch_sub_explicit(&l->word, 1, memory_order_release);
-}
-
-/* X: claim the writer bit (no other writer, no new readers), then wait
- * for the readers already inside to leave */
+/* X: take `writer` (no other writer), set bit 31 (no new readers), then
+ * wait for the readers already inside to leave */
 static inline void bp_hash_lock_x(BPHashLock *l)
 {
-    for (int spins = 0; ; spins++) {
-        uint32_t w = atomic_load_explicit(&l->word, memory_order_relaxed);
-        if (!(w & BP_HASH_LOCK_WRITER) &&
-            atomic_compare_exchange_weak_explicit(&l->word, &w, w | BP_HASH_LOCK_WRITER,
-                memory_order_acquire, memory_order_relaxed))
-            break;
-        bp_hash_wait(spins);
-    }
-    for (int spins = 0;
-         atomic_load_explicit(&l->word, memory_order_acquire) != BP_HASH_LOCK_WRITER;
-         spins++)
-        bp_hash_wait(spins);
+    uint32_t free_word = 0;
+    if (!atomic_compare_exchange_strong_explicit(&l->writer, &free_word, 1,
+            memory_order_acquire, memory_order_relaxed))
+        bp_hash_writer_wait(l);
+    if (atomic_fetch_add_explicit(&l->word, BP_HASH_LOCK_WRITER, memory_order_acquire))
+        bp_hash_lock_x_wait(l);
 }
 
+/* clear bit 31 first, then free `writer`: a reader woken from `writer`
+ * must find bit 31 already clear */
 static inline void bp_hash_unlock_x(BPHashLock *l)
 {
-    atomic_store_explicit(&l->word, 0, memory_order_release);
+    atomic_fetch_sub_explicit(&l->word, BP_HASH_LOCK_WRITER, memory_order_release);
+    if (atomic_exchange_explicit(&l->writer, 0, memory_order_release) == 2)
+        bp_hash_wake(&l->writer);
 }
 
 /*
