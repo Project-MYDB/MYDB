@@ -427,7 +427,7 @@ int bp_init(BufferPool *bp, const MydbHashTable *files)
         return MYDB_ERR;
     }
     for (uint32_t b = 0; b < nb; b++)
-        atomic_init(&bp->hash_locks[b].word, 0);
+        bp_hash_lock_init(&bp->hash_locks[b]);
 
     /*
      * Initialise LRU list back to front: head N-1, N-2, ..., tail 0.

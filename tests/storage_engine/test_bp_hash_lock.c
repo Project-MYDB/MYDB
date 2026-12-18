@@ -43,7 +43,7 @@ static void sleep_ms(long ms)
 static BPHashLock *new_locks(void)
 {
     BPHashLock *l = aligned_alloc(alignof(BPHashLock), NB * sizeof(BPHashLock));
-    for (uint32_t b = 0; b < NB; b++) atomic_init(&l[b].word, 0);
+    for (uint32_t b = 0; b < NB; b++) bp_hash_lock_init(&l[b]);
     return l;
 }
 
@@ -51,7 +51,8 @@ static BPHashLock *new_locks(void)
 static int held_count(BPHashLock *l)
 {
     int n = 0;
-    for (uint32_t b = 0; b < NB; b++) if (atomic_load(&l[b].word) != 0) n++;
+    for (uint32_t b = 0; b < NB; b++)
+        if (atomic_load(&l[b].word) != 0 || atomic_load(&l[b].writer) != 0) n++;
     return n;
 }
 
@@ -138,6 +139,32 @@ static void test_lock_alone(void)
 /* Which buckets a walk holds                                          */
 
 /* A key alone, home in the middle of a bucket: that one bucket. */
+/* Waiters that outlast the spin sleep on the writer futex: two readers
+ * and a writer queue behind a held X, then each is woken and gets in. */
+static void test_lock_sleepers(void)
+{
+    printf("\n[test_lock_sleepers]\n");
+    BPHashLock *l = new_locks();
+
+    bp_hash_lock_x(&l[5]);
+    Locker s1, s2, x;
+    start_locker(&s1, &l[5], false);
+    start_locker(&s2, &l[5], false);
+    start_locker(&x, &l[5], true);
+    CHECK(!done_within(&s1, 50) && !atomic_load(&s2.done) && !atomic_load(&x.done),
+          "S, S and X all wait while X is held");
+    CHECK(atomic_load(&l[5].writer) == 2, "they sleep on the writer futex (word 2)");
+
+    bp_hash_unlock_x(&l[5]);
+    CHECK(done_within(&s1, 5000) && done_within(&s2, 5000) && done_within(&x, 5000),
+          "each one is woken and gets in");
+    pthread_join(s1.tid, NULL);
+    pthread_join(s2.tid, NULL);
+    pthread_join(x.tid, NULL);
+    CHECK(held_count(l) == 0, "both words back to 0");
+    free(l);
+}
+
 static void test_walk_one_bucket(void)
 {
     printf("\n[test_walk_one_bucket]\n");
@@ -466,6 +493,7 @@ int main(void)
 {
     printf("=== test_bp_hash_lock ===\n");
     test_lock_alone();
+    test_lock_sleepers();
     test_walk_one_bucket();
     test_walk_crosses_bucket();
     test_walk_wraps();

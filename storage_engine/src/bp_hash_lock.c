@@ -1,11 +1,131 @@
+#define _GNU_SOURCE
 #include <assert.h>
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 
 #include "bp_hash_lock.h"
 
 /*
  * bp_hash_lock.c — locking the buckets a page hash walk passes (see
- * bp_hash_lock.h). The lock itself is inline in the header.
+ * bp_hash_lock.h). The lock's fast paths are inline in the header; its
+ * waiting parts are here.
  */
+
+static_assert(sizeof(_Atomic uint32_t) == sizeof(uint32_t),
+              "futex needs a plain 32-bit word");
+
+/*
+ * Waiting. From the lock study (lock_study, variant L5); the three
+ * numbers were picked there, not tuned:
+ *   SPIN      rounds of cpu_relax() before sleeping (MariaDB's default
+ *             spin count, innodb_sync_spin_loops). Sleeping at once was
+ *             the slowest variant: a bucket is usually free again within
+ *             a few dozen nanoseconds, and a futex sleep costs microseconds.
+ *   GAP_MAX   a reader that finds the writer still waiting for readers to
+ *             leave reads the word with growing gaps (1, 2, 4 .. GAP_MAX
+ *             pauses), so fewer copies of the line are in the way of the
+ *             leaving readers' fetch_sub and of the writer.
+ *   STALL     if the reader count has not gone down for this many reads,
+ *             a reader inside was probably descheduled: sleep instead of
+ *             spinning on.
+ */
+#define SPIN     30
+#define GAP_MAX  32
+#define STALL     4
+
+static void futex_wait(_Atomic uint32_t *addr, uint32_t val)
+{
+    syscall(SYS_futex, addr, FUTEX_WAIT_PRIVATE, val, NULL, NULL, 0);
+}
+
+void bp_hash_wake(_Atomic uint32_t *addr)
+{
+    syscall(SYS_futex, addr, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+}
+
+void bp_hash_lock_init(BPHashLock *l)
+{
+    atomic_init(&l->word, 0);
+    atomic_init(&l->writer, 0);
+}
+
+/* Take `writer` after the quick CAS failed: spin, then sleep. While
+ * sleepers may exist the mutex word is 2, so the unlock wakes one. */
+void bp_hash_writer_wait(BPHashLock *l)
+{
+    _Atomic uint32_t *m = &l->writer;
+    for (int i = 0; i < SPIN; i++) {
+        cpu_relax();
+        uint32_t free_word = 0;
+        if (atomic_load_explicit(m, memory_order_relaxed) == 0 &&
+            atomic_compare_exchange_weak_explicit(m, &free_word, 1,
+                memory_order_acquire, memory_order_relaxed))
+            return;
+    }
+    while (atomic_exchange_explicit(m, 2, memory_order_acquire) != 0)
+        futex_wait(m, 2);
+}
+
+/* X holds `writer` and has set bit 31: wait for the readers inside to
+ * leave. The last one out wakes us (bp_hash_unlock_s). */
+void bp_hash_lock_x_wait(BPHashLock *l)
+{
+    for (int i = 0; i < SPIN; i++) {
+        cpu_relax();
+        if (atomic_load_explicit(&l->word, memory_order_acquire) == BP_HASH_LOCK_WRITER)
+            return;
+    }
+    uint32_t w;
+    while ((w = atomic_load_explicit(&l->word, memory_order_acquire)) != BP_HASH_LOCK_WRITER)
+        futex_wait(&l->word, w);   /* returns at once if the word changed */
+}
+
+/*
+ * A reader turned away by a writer. seen > bit 31: the writer still
+ * waits for readers to leave, so wait with growing gaps; seen == bit 31:
+ * the writer holds it, its own work is short, so spin plainly. While
+ * waiting only read the word (the line stays shared) and fetch_add again
+ * only once bit 31 is clear. After the spin, sleep on `writer`: its
+ * holder is the writer, so we wake when it leaves, and while we hold
+ * `writer` nobody can set bit 31, so the reader always gets in.
+ */
+void bp_hash_lock_s_wait(BPHashLock *l, uint32_t seen)
+{
+    int gap = 1, stall = 0;
+    for (int i = 0; i < SPIN; i++) {
+        if (seen > BP_HASH_LOCK_WRITER) {
+            for (int k = 0; k < gap; k++) cpu_relax();
+            if (gap < GAP_MAX) gap *= 2;
+        } else {
+            cpu_relax();
+        }
+        uint32_t w = atomic_load_explicit(&l->word, memory_order_relaxed);
+        if (!(w & BP_HASH_LOCK_WRITER)) {
+            uint32_t got = atomic_fetch_add_explicit(&l->word, 1, memory_order_acquire);
+            if (!(got & BP_HASH_LOCK_WRITER)) return;
+            bp_hash_unlock_s(l);          /* a writer got in first: back out */
+            seen = got;
+            stall = 0;
+            continue;
+        }
+        if (w > BP_HASH_LOCK_WRITER && seen > BP_HASH_LOCK_WRITER && w >= seen) {
+            if (++stall >= STALL) break;  /* readers not leaving */
+        } else {
+            stall = 0;
+        }
+        seen = w;
+    }
+
+    uint32_t free_word = 0;
+    if (!atomic_compare_exchange_strong_explicit(&l->writer, &free_word, 1,
+            memory_order_acquire, memory_order_relaxed))
+        bp_hash_writer_wait(l);
+    uint32_t got = atomic_fetch_add_explicit(&l->word, 1, memory_order_acquire);
+    assert(!(got & BP_HASH_LOCK_WRITER)); (void)got;
+    if (atomic_exchange_explicit(&l->writer, 0, memory_order_release) == 2)
+        bp_hash_wake(&l->writer);
+}
 
 static void lock_one(BPHashLock *locks, uint32_t b, bool x)
 {
