@@ -973,15 +973,23 @@ int engine_alter_user_quota(EngineState *eng, int conn_id,
  *  result_out and the parser's PARSER_ERR is returned to the caller.
  * ==================================================================== */
 
-int engine_execute_sql(EngineState *eng, int conn_id, const char *sql,
-                       char *result_out, size_t result_cap)
+/* Parse and run `sql` for a connection.  The result goes to `sink` if it
+ * is given, otherwise to result_out as the MyDB client's text (with the
+ * timing suffix). */
+static int execute_sql(EngineState *eng, int conn_id, const char *sql,
+                       char *result_out, size_t result_cap,
+                       ResultSink *sink)
 {
-    if (!eng || !sql || !result_out || result_cap == 0) return MYDB_ERR;
 
     /* Scope the statement to the requesting connection: `c` and its
      * partition are handed down to everything the statement reaches. */
     Connection *c = conn_at(eng, conn_id);
-    if (!c) { eng->active_conn = -1; return MYDB_ERR_PERM; }
+    if (!c) {
+        eng->active_conn = -1;
+        if (sink)
+            sink->error(sink->ctx, MYDB_ERR_PERM, NULL, "not logged in", NULL);
+        return MYDB_ERR_PERM;
+    }
     eng->active_conn = conn_id;
 
     ParserAST *ast = NULL;
@@ -990,8 +998,12 @@ int engine_execute_sql(EngineState *eng, int conn_id, const char *sql,
 
     int rc = parser_parse(sql, &ast, err_buf, sizeof(err_buf));
     if (rc != PARSER_OK) {
-        snprintf(result_out, result_cap, "  Error: %s",
-                 err_buf[0] ? err_buf : "parse error");
+        if (sink)
+            sink->error(sink->ctx, MYDB_ERR, NULL,
+                        err_buf[0] ? err_buf : "parse error", NULL);
+        else
+            snprintf(result_out, result_cap, "  Error: %s",
+                     err_buf[0] ? err_buf : "parse error");
         eng->active_conn = -1;
         return MYDB_ERR;
     }
@@ -1006,6 +1018,7 @@ int engine_execute_sql(EngineState *eng, int conn_id, const char *sql,
     ectx.partition = part;
     ectx.conn      = c;
     ectx.conn_id   = conn_id;
+    ectx.sink      = NULL;       /* exec_engine_execute sets it */
     ectx.stats     = c->schema_active
                      ? sb_get(&eng->stats_buf, c->partition_id,
                               c->current_schema_name)
@@ -1034,7 +1047,8 @@ int engine_execute_sql(EngineState *eng, int conn_id, const char *sql,
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
 
-    rc = exec_engine_execute(&ectx, ast, result_out, result_cap);
+    rc = sink ? exec_engine_execute_sink(&ectx, ast, sink)
+              : exec_engine_execute(&ectx, ast, result_out, result_cap);
     parser_free_ast(ast);
 
     /* Phase 1 pin/release discipline leak check (PARTITION_BUFFER_DESIGN.md) —
@@ -1046,8 +1060,8 @@ int engine_execute_sql(EngineState *eng, int conn_id, const char *sql,
 
     clock_gettime(CLOCK_MONOTONIC, &t1);
 
-    /* Append "  (Xs)" to the last character of a successful result. */
-    if (rc == MYDB_OK) {
+    /* Append "  (Xs)" to the last character of a successful text result. */
+    if (rc == MYDB_OK && !sink) {
         double elapsed = (double)(t1.tv_sec  - t0.tv_sec)
                        + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-9;
         size_t len = strlen(result_out);
@@ -1057,4 +1071,18 @@ int engine_execute_sql(EngineState *eng, int conn_id, const char *sql,
 
     eng->active_conn = -1;
     return rc;
+}
+
+int engine_execute_sql(EngineState *eng, int conn_id, const char *sql,
+                       char *result_out, size_t result_cap)
+{
+    if (!eng || !sql || !result_out || result_cap == 0) return MYDB_ERR;
+    return execute_sql(eng, conn_id, sql, result_out, result_cap, NULL);
+}
+
+int engine_execute_sql_sink(EngineState *eng, int conn_id, const char *sql,
+                            ResultSink *sink)
+{
+    if (!eng || !sql || !sink) return MYDB_ERR;
+    return execute_sql(eng, conn_id, sql, NULL, 0, sink);
 }

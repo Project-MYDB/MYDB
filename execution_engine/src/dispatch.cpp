@@ -6,124 +6,99 @@
  */
 
 #include "ast_executor.hpp"
+#include "exec_sink.hpp"
 
 #include <cstdio>
 
-int exec_dispatch(ExecContext *ectx, const ASTNode *node,
-                  char *out, size_t cap)
+int exec_dispatch(ExecContext *ectx, const ASTNode *node)
 {
     switch (node->type) {
 
     /* TCL */
     case StatementType::TRANSACTION:
         return exec_tcl(ectx,
-                        static_cast<const TransactionStatement *>(node),
-                        out, cap);
+                        static_cast<const TransactionStatement *>(node));
 
     /* DDL */
     case StatementType::CREATE_TABLE:
         return exec_create_table(ectx,
-                                 static_cast<const CreateTableStatement *>(node),
-                                 out, cap);
+                                 static_cast<const CreateTableStatement *>(node));
     case StatementType::CREATE_INDEX:
         return exec_create_index(ectx,
-                                 static_cast<const CreateIndexStatement *>(node),
-                                 out, cap);
+                                 static_cast<const CreateIndexStatement *>(node));
     case StatementType::DROP_TABLE:
         return exec_drop_table(ectx,
-                               static_cast<const DropTableStatement *>(node),
-                               out, cap);
+                               static_cast<const DropTableStatement *>(node));
     case StatementType::CREATE_DATABASE:
         return exec_create_database(ectx,
-                                    static_cast<const CreateDatabaseStatement *>(node),
-                                    out, cap);
+                                    static_cast<const CreateDatabaseStatement *>(node));
     case StatementType::DROP_DATABASE:
         return exec_drop_database(ectx,
-                                  static_cast<const DropDatabaseStatement *>(node),
-                                  out, cap);
+                                  static_cast<const DropDatabaseStatement *>(node));
     case StatementType::USE:
         return exec_use(ectx,
-                        static_cast<const UseStatement *>(node),
-                        out, cap);
+                        static_cast<const UseStatement *>(node));
     case StatementType::SHOW_TABLES:
         return exec_show_tables(ectx,
-                                static_cast<const ShowTablesStatement *>(node),
-                                out, cap);
+                                static_cast<const ShowTablesStatement *>(node));
     case StatementType::SHOW_DATABASES:
         return exec_show_databases(ectx,
-                                   static_cast<const ShowDatabasesStatement *>(node),
-                                   out, cap);
+                                   static_cast<const ShowDatabasesStatement *>(node));
     case StatementType::SHOW_CURRENT_DB:
         return exec_database(ectx,
-                             static_cast<const DatabaseStatement *>(node),
-                             out, cap);
+                             static_cast<const DatabaseStatement *>(node));
     case StatementType::SHOW_USERS:
         return exec_show_users(ectx,
-                               static_cast<const ShowUsersStatement *>(node),
-                               out, cap);
+                               static_cast<const ShowUsersStatement *>(node));
     case StatementType::SHOW_GRANTS:
         return exec_show_grants(ectx,
-                                static_cast<const ShowGrantsStatement *>(node),
-                                out, cap);
+                                static_cast<const ShowGrantsStatement *>(node));
     case StatementType::DESCRIBE_TABLE:
         return exec_describe_table(ectx,
-                                   static_cast<const DescribeTableStatement *>(node),
-                                   out, cap);
+                                   static_cast<const DescribeTableStatement *>(node));
     case StatementType::DESCRIBE_SCHEMA:
         return exec_describe_schema(ectx,
-                                    static_cast<const DescribeSchemaStatement *>(node),
-                                    out, cap);
+                                    static_cast<const DescribeSchemaStatement *>(node));
     case StatementType::DESCRIBE_PARTITION:
         return exec_describe_partition(ectx,
-                                       static_cast<const DescribePartitionStatement *>(node),
-                                       out, cap);
+                                       static_cast<const DescribePartitionStatement *>(node));
     case StatementType::DISCONNECT:
         return exec_disconnect(ectx,
-                               static_cast<const DisconnectStatement *>(node),
-                               out, cap);
+                               static_cast<const DisconnectStatement *>(node));
 
     /* DML */
     case StatementType::INSERT:
         return exec_insert(ectx,
-                           static_cast<const InsertStatement *>(node),
-                           out, cap);
+                           static_cast<const InsertStatement *>(node));
     case StatementType::UPDATE:
         return exec_update(ectx,
-                           static_cast<const UpdateStatement *>(node),
-                           out, cap);
+                           static_cast<const UpdateStatement *>(node));
     case StatementType::DELETE:
         return exec_delete(ectx,
-                           static_cast<const DeleteStatement *>(node),
-                           out, cap);
+                           static_cast<const DeleteStatement *>(node));
 
     /* DQL */
     case StatementType::SELECT:
         return exec_select(ectx,
-                           static_cast<const SelectStatement *>(node),
-                           out, cap);
+                           static_cast<const SelectStatement *>(node));
 
     /* Utility */
     case StatementType::ANALYZE_TABLE:
         return exec_analyze_table(ectx,
-                                  static_cast<const AnalyzeTableStatement *>(node),
-                                  out, cap);
+                                  static_cast<const AnalyzeTableStatement *>(node));
 
     /* User management */
     case StatementType::CREATE_USER:
         return exec_create_user(ectx,
-                                static_cast<const CreateUserStatement *>(node),
-                                out, cap);
+                                static_cast<const CreateUserStatement *>(node));
     case StatementType::DROP_USER:
         return exec_drop_user(ectx,
-                              static_cast<const DropUserStatement *>(node),
-                              out, cap);
+                              static_cast<const DropUserStatement *>(node));
     case StatementType::ALTER_USER:
         return exec_alter_user(ectx,
-                               static_cast<const AlterUserStatement *>(node),
-                               out, cap);
+                               static_cast<const AlterUserStatement *>(node));
 
     default:
-        std::snprintf(out, cap, "unsupported statement type");
-        return MYDB_ERR;
+        return sink_errorf(ectx, MYDB_ERR, "unsupported statement type");
     }
 }

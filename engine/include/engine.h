@@ -10,6 +10,7 @@
 #include "system_schema.h"
 #include "connection.h"
 #include "stats_buffer.h"
+#include "result_sink.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -335,6 +336,15 @@ int engine_alter_user_quota(EngineState *eng, int conn_id,
 int engine_execute_sql(EngineState *eng, int conn_id,
                        const char *sql,
                        char *result_out, size_t result_cap);
+
+/* The same, but the result goes to `sink` (see result_sink.h) instead of
+ * being written as text: begin_rows / row / complete for a statement that
+ * succeeds, error for one that fails (a parse error included).  Exactly one
+ * of complete() and error() is called.  No timing text is added.
+ *
+ * Returns the same codes as engine_execute_sql. */
+int engine_execute_sql_sink(EngineState *eng, int conn_id,
+                            const char *sql, ResultSink *sink);
 
 
 #ifdef __cplusplus

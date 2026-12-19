@@ -39,6 +39,11 @@ int exec_engine_execute(ExecContext *ectx,
                         ParserAST *ast,
                         char *result_out, size_t result_cap);
 
+/* The same, but the result goes to `sink` (result_sink.h) instead of text. */
+int exec_engine_execute_sink(ExecContext *ectx,
+                             ParserAST *ast,
+                             struct ResultSink *sink);
+
 #ifdef __cplusplus
 }
 #endif

@@ -18,64 +18,47 @@
  */
 
 #include "ast_executor.hpp"
-
-#include <cstdio>
+#include "exec_sink.hpp"
 
 /* Defined here; declared extern in ast_executor.hpp so every other
  * .cpp file that includes ast_executor.hpp can read and test this flag. */
 bool g_in_explicit_txn = false;
 
-int exec_tcl(ExecContext *ectx, const TransactionStatement *s,
-             char *out, size_t cap)
+int exec_tcl(ExecContext *ectx, const TransactionStatement *s)
 {
     int rc;
 
     switch (s->command) {
 
     case TransactionCommand::BEGIN:
-        if (g_in_explicit_txn) {
-            snprintf(out, cap, "  Error: there is already an open transaction");
-            return MYDB_ERR;
-        }
+        if (g_in_explicit_txn)
+            return sink_errorf(ectx, MYDB_ERR,
+                               "there is already an open transaction");
         rc = pm_begin(ectx->partition);
-        if (rc != MYDB_OK) {
-            snprintf(out, cap, "  Error: pm_begin failed (rc=%d)", rc);
-            return rc;
-        }
+        if (rc != MYDB_OK)
+            return sink_errorf(ectx, rc, "pm_begin failed (rc=%d)", rc);
         g_in_explicit_txn = true;
-        snprintf(out, cap, "OK  BEGIN");
-        return MYDB_OK;
+        return sink_ok(ectx, "BEGIN", -1, "OK  BEGIN");
 
     case TransactionCommand::COMMIT:
-        if (!g_in_explicit_txn) {
-            snprintf(out, cap, "  Error: no active transaction");
-            return MYDB_ERR_NO_TXN;
-        }
+        if (!g_in_explicit_txn)
+            return sink_errorf(ectx, MYDB_ERR_NO_TXN, "no active transaction");
         rc = pm_commit(ectx->partition);
         g_in_explicit_txn = false;   /* clear even on error — txn is dead */
-        if (rc != MYDB_OK) {
-            snprintf(out, cap, "  Error: commit failed (rc=%d)", rc);
-            return rc;
-        }
-        snprintf(out, cap, "OK  COMMIT");
-        return MYDB_OK;
+        if (rc != MYDB_OK)
+            return sink_errorf(ectx, rc, "commit failed (rc=%d)", rc);
+        return sink_ok(ectx, "COMMIT", -1, "OK  COMMIT");
 
     case TransactionCommand::ROLLBACK:
-        if (!g_in_explicit_txn) {
-            snprintf(out, cap, "  Error: no active transaction");
-            return MYDB_ERR_NO_TXN;
-        }
+        if (!g_in_explicit_txn)
+            return sink_errorf(ectx, MYDB_ERR_NO_TXN, "no active transaction");
         rc = pm_rollback(ectx->partition);
         g_in_explicit_txn = false;
-        if (rc != MYDB_OK) {
-            snprintf(out, cap, "  Error: rollback failed (rc=%d)", rc);
-            return rc;
-        }
-        snprintf(out, cap, "OK  ROLLBACK");
-        return MYDB_OK;
+        if (rc != MYDB_OK)
+            return sink_errorf(ectx, rc, "rollback failed (rc=%d)", rc);
+        return sink_ok(ectx, "ROLLBACK", -1, "OK  ROLLBACK");
 
     default:
-        snprintf(out, cap, "  Error: unknown transaction command");
-        return MYDB_ERR;
+        return sink_errorf(ectx, MYDB_ERR, "unknown transaction command");
     }
 }

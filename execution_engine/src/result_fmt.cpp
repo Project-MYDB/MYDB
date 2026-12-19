@@ -29,7 +29,7 @@
  * format_error
  * ====================================================================== */
 
-void format_error(int rc, char *out, size_t cap, const char *ctx)
+void format_error_message(int rc, char *out, size_t cap, const char *ctx)
 {
     const char *msg;
     switch (rc) {
@@ -49,8 +49,15 @@ void format_error(int rc, char *out, size_t cap, const char *ctx)
     default:                      msg = "internal error";                   break;
     }
 
-    if (ctx) snprintf(out, cap, "  Error: %s: %s", msg, ctx);
-    else     snprintf(out, cap, "  Error: %s",     msg);
+    if (ctx) snprintf(out, cap, "%s: %s", msg, ctx);
+    else     snprintf(out, cap, "%s",      msg);
+}
+
+void format_error(int rc, char *out, size_t cap, const char *ctx)
+{
+    char msg[256];
+    format_error_message(rc, msg, sizeof(msg), ctx);
+    snprintf(out, cap, "  Error: %s", msg);
 }
 
 /* ======================================================================
@@ -111,6 +118,64 @@ std::string value_to_str(const Value &v, const ColumnDef &col)
         int year = (int)dt;
         snprintf(tmp, sizeof(tmp), "%04d-%02d-%02d %02d:%02d:%02d",
                  year, mon, day, hour, min, sec);
+        return tmp;
+    }
+
+    default:
+        return "?";
+    }
+}
+
+std::string pg_value_to_text(const Value &v, const ColumnDef &col)
+{
+    char tmp[128];
+
+    switch (col.type) {
+
+    case TYPE_INT:
+        snprintf(tmp, sizeof(tmp), "%d", v.v.int_val);
+        return tmp;
+
+    case TYPE_DECIMAL: {
+        int scale = (col.scale > 0) ? col.scale : 2;
+        int64_t div = 1;
+        for (int i = 0; i < scale; i++) div *= 10;
+        int64_t raw = v.v.decimal_val;
+        bool neg = raw < 0;
+        uint64_t mag = neg ? (uint64_t)(-(raw + 1)) + 1u : (uint64_t)raw;
+        char fmt[24];
+        snprintf(fmt, sizeof(fmt), "%%s%%llu.%%0%dllu", scale);
+        snprintf(tmp, sizeof(tmp), fmt, neg ? "-" : "",
+                 (unsigned long long)(mag / (uint64_t)div),
+                 (unsigned long long)(mag % (uint64_t)div));
+        return tmp;
+    }
+
+    case TYPE_VARCHAR:
+        return std::string(v.v.varchar_val.data);
+
+    case TYPE_BOOL:
+        return v.v.bool_val ? "t" : "f";
+
+    case TYPE_ENUM:
+        if (v.v.enum_val < col.num_enum_values)
+            return col.enum_values[v.v.enum_val];
+        return "?";
+
+    case TYPE_DATE:
+        snprintf(tmp, sizeof(tmp), "%04d-%02d-%02d", v.v.date_val / 10000,
+                 (v.v.date_val / 100) % 100, v.v.date_val % 100);
+        return tmp;
+
+    case TYPE_DATETIME: {
+        int64_t dt  = v.v.datetime_val;
+        int sec  = (int)(dt % 100); dt /= 100;
+        int min  = (int)(dt % 100); dt /= 100;
+        int hour = (int)(dt % 100); dt /= 100;
+        int day  = (int)(dt % 100); dt /= 100;
+        int mon  = (int)(dt % 100); dt /= 100;
+        snprintf(tmp, sizeof(tmp), "%04d-%02d-%02d %02d:%02d:%02d",
+                 (int)dt, mon, day, hour, min, sec);
         return tmp;
     }
 

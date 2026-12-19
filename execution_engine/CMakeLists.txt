@@ -32,6 +32,8 @@ add_library(execution_engine STATIC
     src/value_cast.cpp
     src/expr_eval.cpp
     src/result_fmt.cpp
+    src/text_sink.cpp
+    src/exec_sink.cpp
 )
 
 target_include_directories(execution_engine PUBLIC

@@ -1,4 +1,6 @@
 #pragma once
+
+#include "exec_sink.hpp"
 /*
  * exec_internal.h — shared helpers for DML auto-commit.
  *
@@ -41,26 +43,23 @@
  * Precondition guards used at the top of every handler.
  * Each expands to a complete if-return so it is safe without braces.
  * The per-session flags now live on the Connection inside ExecContext.
- * Requires: `out`, `cap` in scope (the handler's output buffer params).
+ * They report through ectx->sink.
  */
 
 #define REQUIRE_LOGIN(ectx)                                             \
     if (!(ectx)->conn->logged_in) {                                     \
-        snprintf(out, cap, "  Error: not logged in");                   \
-        return MYDB_ERR_PERM;                                           \
+        return sink_errorf((ectx), MYDB_ERR_PERM, "not logged in");     \
     }
 
 #define REQUIRE_SCHEMA(ectx)                                                        \
     if (!(ectx)->conn->schema_active) {                                             \
-        snprintf(out, cap,                                                          \
-                 "  Error: no schema selected — run USE <schema> first");           \
-        return MYDB_ERR;                                                            \
+        return sink_errorf((ectx), MYDB_ERR,                                        \
+                           "no schema selected — run USE <schema> first");          \
     }
 
 #define REQUIRE_PARTITION(ectx)                                            \
     if (!(ectx)->conn->partition_open) {                                    \
-        snprintf(out, cap, "  Error: user owns no partition");              \
-        return MYDB_ERR_PERM;                                               \
+        return sink_errorf((ectx), MYDB_ERR_PERM, "user owns no partition");\
     }
 
 #define AUTOCOMMIT_BEGIN(ectx)              \

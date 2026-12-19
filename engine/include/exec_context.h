@@ -44,6 +44,7 @@ extern "C" {
 struct EngineState;
 struct PartitionCtx;
 struct Connection;
+struct ResultSink;
 
 typedef struct {
     struct EngineState   *engine;    /* global: DatabaseFile, SystemSchema, StatsBuffer */
@@ -51,6 +52,8 @@ typedef struct {
     struct Connection    *conn;      /* per-session: auth state, active schema name */
     int                   conn_id;   /* that session's handle, for engine_* calls */
     StatsFile            *stats;     /* planner input; NULL = no stats for this schema */
+    struct ResultSink    *sink;      /* where the statement's result goes; set by
+                                        exec_engine_execute (see result_sink.h) */
 } ExecContext;
 
 #ifdef __cplusplus

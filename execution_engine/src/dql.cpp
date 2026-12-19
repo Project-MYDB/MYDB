@@ -149,23 +149,59 @@ make_select_header(const RelationDef *rel, const SelectStatement *s)
     return cols;
 }
 
+/* Column labels and types for a SELECT, parallel to make_select_header. */
+static std::vector<SinkCol>
+make_select_columns(const RelationDef *rel, const SelectStatement *s)
+{
+    std::vector<std::string> names = make_select_header(rel, s);
+    std::vector<SinkCol> cols;
+    if (s->is_select_all) {
+        for (int i = 0; i < rel->num_columns; i++)
+            cols.push_back(sink_col_of(names[(size_t)i], rel->columns[i]));
+        return cols;
+    }
+    for (size_t i = 0; i < s->select_list.size(); i++) {
+        const SelectItem &item = s->select_list[i];
+        int idx = resolve_col(rel, item.column);
+        if (item.kind != SelectItem::Kind::Aggregate) {
+            cols.push_back(idx >= 0 ? sink_col_of(names[i], rel->columns[idx])
+                                    : SinkCol{ names[i], SINK_TEXT, -1 });
+            continue;
+        }
+        const std::string &f = item.agg_func;
+        if (f == "COUNT")
+            cols.push_back({ names[i], SINK_INT8, -1 });
+        else if (f == "SUM")
+            cols.push_back({ names[i],
+                (idx >= 0 && rel->columns[idx].type == TYPE_INT) ? SINK_INT8
+                                                                  : SINK_NUMERIC, -1 });
+        else if (f == "AVG")
+            cols.push_back({ names[i], SINK_NUMERIC, -1 });
+        else /* MIN, MAX: the column's own type */
+            cols.push_back(idx >= 0 ? sink_col_of(names[i], rel->columns[idx])
+                                    : SinkCol{ names[i], SINK_TEXT, -1 });
+    }
+    return cols;
+}
+
 /* Build one plain result row from a storage Row. */
-static std::vector<std::string>
-make_select_row(const RelationDef *rel,
+static std::vector<Cell>
+make_select_row(ExecContext *ectx,
+                const RelationDef *rel,
                 const Row *row,
                 const SelectStatement *s)
 {
-    std::vector<std::string> cells;
+    std::vector<Cell> cells;
     if (s->is_select_all) {
         for (int i = 0; i < rel->num_columns; i++)
-            cells.push_back(value_to_str(row->cols[i], rel->columns[i]));
+            cells.push_back(cell_of(ectx, row->cols[i], rel->columns[i]));
     } else {
         for (const auto &item : s->select_list) {
             int idx = (item.kind == SelectItem::Kind::Column)
                       ? resolve_col(rel, item.column) : -1;
             cells.push_back(idx >= 0
-                            ? value_to_str(row->cols[idx], rel->columns[idx])
-                            : "NULL");
+                            ? cell_of(ectx, row->cols[idx], rel->columns[idx])
+                            : Cell::Null());
         }
     }
     return cells;
@@ -262,12 +298,13 @@ static void agg_accumulate(AggState *states, int n,
 
 
 /* Build one aggregate result row from the AggState accumulators. */
-static std::vector<std::string>
-make_agg_row(const RelationDef *rel,
+static std::vector<Cell>
+make_agg_row(ExecContext *ectx,
+             const RelationDef *rel,
              const SelectStatement *s,
              const AggState *states, int n)
 {
-    std::vector<std::string> cells;
+    std::vector<Cell> cells;
     char tmp[64];
 
     for (int i = 0; i < n; i++) {
@@ -279,7 +316,7 @@ make_agg_row(const RelationDef *rel,
             cells.push_back(tmp);
         } else if (func == "SUM") {
             if (!st.has_value) {
-                cells.push_back("NULL");
+                cells.push_back(Cell::Null());
             } else if (st.col_idx >= 0 &&
                        rel->columns[st.col_idx].type == TYPE_INT) {
                 snprintf(tmp, sizeof(tmp), "%lld", (long long)(int64_t)st.sum);
@@ -294,35 +331,36 @@ make_agg_row(const RelationDef *rel,
             }
         } else if (func == "AVG") {
             if (st.count == 0) {
-                cells.push_back("NULL");
+                cells.push_back(Cell::Null());
             } else {
                 snprintf(tmp, sizeof(tmp), "%.2f", st.sum / (double)st.count);
                 cells.push_back(tmp);
             }
         } else if (func == "MIN" || func == "MAX") {
             if (!st.has_value) {
-                cells.push_back("NULL");
+                cells.push_back(Cell::Null());
             } else {
                 const Value &val = (func == "MIN") ? st.min_val : st.max_val;
                 cells.push_back(st.col_idx >= 0
-                                ? value_to_str(val, rel->columns[st.col_idx])
-                                : "NULL");
+                                ? cell_of(ectx, val, rel->columns[st.col_idx])
+                                : Cell::Null());
             }
         } else {
-            cells.push_back("NULL");
+            cells.push_back(Cell::Null());
         }
     }
     return cells;
 }
 
 /* Build one GROUP BY result row. */
-static std::vector<std::string>
-make_group_row(const RelationDef *rel,
+static std::vector<Cell>
+make_group_row(ExecContext *ectx,
+               const RelationDef *rel,
                const SelectStatement *s,
                const Row &key_row,
                const std::vector<AggState> &states)
 {
-    std::vector<std::string> cells;
+    std::vector<Cell> cells;
     char tmp[64];
 
     for (size_t i = 0; i < s->select_list.size(); i++) {
@@ -331,8 +369,8 @@ make_group_row(const RelationDef *rel,
         if (item.kind == SelectItem::Kind::Column) {
             int idx = resolve_col(rel, item.column);
             cells.push_back(idx >= 0
-                            ? value_to_str(key_row.cols[idx], rel->columns[idx])
-                            : "NULL");
+                            ? cell_of(ectx, key_row.cols[idx], rel->columns[idx])
+                            : Cell::Null());
         } else if (item.kind == SelectItem::Kind::Aggregate) {
             const AggState    &st   = states[i];
             const std::string &func = item.agg_func;
@@ -342,7 +380,7 @@ make_group_row(const RelationDef *rel,
                 cells.push_back(tmp);
             } else if (func == "SUM") {
                 if (!st.has_value) {
-                    cells.push_back("NULL");
+                    cells.push_back(Cell::Null());
                 } else if (st.col_idx >= 0 &&
                            rel->columns[st.col_idx].type == TYPE_INT) {
                     snprintf(tmp, sizeof(tmp), "%lld",
@@ -359,7 +397,7 @@ make_group_row(const RelationDef *rel,
                 }
             } else if (func == "AVG") {
                 if (st.count == 0)
-                    cells.push_back("NULL");
+                    cells.push_back(Cell::Null());
                 else {
                     snprintf(tmp, sizeof(tmp), "%.2f",
                              st.sum / (double)st.count);
@@ -367,18 +405,18 @@ make_group_row(const RelationDef *rel,
                 }
             } else if (func == "MIN" || func == "MAX") {
                 if (!st.has_value)
-                    cells.push_back("NULL");
+                    cells.push_back(Cell::Null());
                 else {
                     const Value &val = (func == "MIN") ? st.min_val : st.max_val;
                     cells.push_back(st.col_idx >= 0
-                                    ? value_to_str(val, rel->columns[st.col_idx])
-                                    : "NULL");
+                                    ? cell_of(ectx, val, rel->columns[st.col_idx])
+                                    : Cell::Null());
                 }
             } else {
-                cells.push_back("NULL");
+                cells.push_back(Cell::Null());
             }
         } else {
-            cells.push_back("NULL");
+            cells.push_back(Cell::Null());
         }
     }
     return cells;
@@ -504,8 +542,7 @@ static Row make_key_row(const GroupKey      &key,
 static int exec_group_by(ExecContext           *ectx,
                          const SelectStatement *s,
                          const RelationDef     *rel,
-                         RelationDef           *rel_rw,
-                         char *out, size_t cap)
+                         RelationDef           *rel_rw)
 {
     /* Resolve GROUP BY column indices (already validated). */
     std::vector<int> grp_idxs;
@@ -630,13 +667,12 @@ static int exec_group_by(ExecContext           *ectx,
             std::sort(results.begin(), results.end(), pair_cmp);
     }
 
-    ResultBuf rb(out, cap);
-    TableBuilder tb;
-    tb.set_headers(make_select_header(rel, s));
+    SinkTable tb(ectx);
+    tb.set_columns(make_select_columns(rel, s));
     for (size_t i = start; i < end; i++)
-        tb.add_row(make_group_row(rel, s, results[i].first, results[i].second));
-    tb.render(rb);
-    return MYDB_OK;
+        tb.add_row(make_group_row(ectx, rel, s, results[i].first, results[i].second));
+    int src = tb.emit();
+    return src != MYDB_OK ? src : sink_end_rows(ectx, "SELECT");
 }
 
 
@@ -1150,25 +1186,24 @@ static std::vector<DPGroup> find_dp_groups(const std::vector<JoinStep> &steps)
 /* ====================================================================== */
 /*  exec_join_select — top-level JOIN handler                            */
 /* ====================================================================== */
-static int exec_join_select(ExecContext *ectx, const SelectStatement *s,
-                            char *out, size_t cap)
+static int exec_join_select(ExecContext *ectx, const SelectStatement *s)
 {
     PartitionCtx *pc = ectx->partition;
 
     int rc = engine_check_access(ectx->engine, ectx->conn_id, 0);
     if (rc != MYDB_OK) {
-        format_error(rc, out, cap, s->from_list[0].table_name.c_str());
+        sink_error_rc(ectx, rc, s->from_list[0].table_name.c_str());
         return rc;
     }
 
     /* Aggregates / GROUP BY across joins are out of scope for Phase 1. */
     if (!s->group_by.empty()) {
-        snprintf(out, cap, "  Error: GROUP BY with JOIN is not supported");
+        sink_errorf(ectx, MYDB_ERR, "GROUP BY with JOIN is not supported");
         return MYDB_ERR;
     }
     for (const auto &it : s->select_list)
         if (it.kind == SelectItem::Kind::Aggregate) {
-            snprintf(out, cap, "  Error: aggregates with JOIN are not supported");
+            sink_errorf(ectx, MYDB_ERR, "aggregates with JOIN are not supported");
             return MYDB_ERR;
         }
 
@@ -1177,7 +1212,7 @@ static int exec_join_select(ExecContext *ectx, const SelectStatement *s,
     for (const auto &fi : s->from_list) {
         const RelationDef *r = pm_find_relation_const(pc, fi.table_name.c_str());
         if (!r) {
-            snprintf(out, cap, "  Error: table '%s' does not exist",
+            sink_errorf(ectx, MYDB_ERR_NOT_FOUND, "table '%s' does not exist",
                      fi.table_name.c_str());
             return MYDB_ERR_NOT_FOUND;
         }
@@ -1187,7 +1222,7 @@ static int exec_join_select(ExecContext *ectx, const SelectStatement *s,
     for (const auto &jc : s->join_list) {
         const RelationDef *r = pm_find_relation_const(pc, jc.join_table.c_str());
         if (!r) {
-            snprintf(out, cap, "  Error: table '%s' does not exist",
+            sink_errorf(ectx, MYDB_ERR_NOT_FOUND, "table '%s' does not exist",
                      jc.join_table.c_str());
             return MYDB_ERR_NOT_FOUND;
         }
@@ -1229,15 +1264,14 @@ static int exec_join_select(ExecContext *ectx, const SelectStatement *s,
         int s1, c1, s2, c2;
         if (!seg_resolve(segs, lt, lcn, s1, c1) ||
             !seg_resolve(segs, rt, rcn, s2, c2)) {
-            snprintf(out, cap, "  Error: JOIN ON column does not exist");
+            sink_errorf(ectx, MYDB_ERR, "JOIN ON column does not exist");
             return MYDB_ERR;
         }
         /* One side must reference the table being added (right_seg). */
         if (s1 == st.right_seg) { st.new_col = c1; st.prev_seg = s2; st.prev_col = c2; }
         else if (s2 == st.right_seg) { st.new_col = c2; st.prev_seg = s1; st.prev_col = c1; }
         else {
-            snprintf(out, cap,
-                     "  Error: JOIN ON must reference the joined table '%s'",
+            sink_errorf(ectx, MYDB_ERR, "JOIN ON must reference the joined table '%s'",
                      jc.join_table.c_str());
             return MYDB_ERR;
         }
@@ -1265,8 +1299,7 @@ static int exec_join_select(ExecContext *ectx, const SelectStatement *s,
                         if (it.table == segs[i].label ||
                             strcmp(it.table.c_str(), segs[i].rel->relation_name) == 0)
                             { sg = i; break; }
-                    if (sg < 0) { snprintf(out, cap,
-                        "  Error: unknown table '%s' in SELECT", it.table.c_str());
+                    if (sg < 0) { sink_errorf(ectx, MYDB_ERR, "unknown table '%s' in SELECT", it.table.c_str());
                         return MYDB_ERR; }
                     add_all_seg_cols(sg);
                 } else {
@@ -1275,7 +1308,7 @@ static int exec_join_select(ExecContext *ectx, const SelectStatement *s,
             } else { /* Column */
                 int sg, ci;
                 if (!seg_resolve(segs, it.table, it.column, sg, ci)) {
-                    snprintf(out, cap, "  Error: column '%s' does not exist",
+                    sink_errorf(ectx, MYDB_ERR, "column '%s' does not exist",
                              it.column.c_str());
                     return MYDB_ERR;
                 }
@@ -1424,7 +1457,7 @@ static int exec_join_select(ExecContext *ectx, const SelectStatement *s,
         for (const auto &ob : s->order_by) {
             int sg, ci;
             if (!seg_resolve(segs, ob.table, ob.column, sg, ci)) {
-                snprintf(out, cap, "  Error: ORDER BY column '%s' does not exist",
+                sink_errorf(ectx, MYDB_ERR, "ORDER BY column '%s' does not exist",
                          ob.column.c_str());
                 return MYDB_ERR;
             }
@@ -1456,34 +1489,33 @@ static int exec_join_select(ExecContext *ectx, const SelectStatement *s,
                    ? std::min(start + (size_t)s->limit, total) : total;
 
     /* ---- Render ---- */
-    ResultBuf rb(out, cap);
-    TableBuilder tb;
-    std::vector<std::string> headers;
-    headers.reserve(proj.size());
-    for (auto &p : proj) headers.push_back(p.label);
-    tb.set_headers(headers);
+    SinkTable tb(ectx);
+    std::vector<SinkCol> out_cols;
+    out_cols.reserve(proj.size());
+    for (auto &p : proj)
+        out_cols.push_back(sink_col_of(p.label, segs[p.seg].rel->columns[p.col]));
+    tb.set_columns(out_cols);
 
     for (size_t i = start; i < end; i++) {
         const JoinedRow &jr = acc[i];
-        std::vector<std::string> cells;
+        std::vector<Cell> cells;
         cells.reserve(proj.size());
         for (auto &p : proj) {
-            if (jr.isnull[p.seg]) cells.push_back("NULL");
-            else cells.push_back(value_to_str(jr.cells[p.seg].cols[p.col],
-                                              segs[p.seg].rel->columns[p.col]));
+            if (jr.isnull[p.seg]) cells.push_back(Cell::Null());
+            else cells.push_back(cell_of(ectx, jr.cells[p.seg].cols[p.col],
+                                         segs[p.seg].rel->columns[p.col]));
         }
         tb.add_row(cells);
     }
-    tb.render(rb);
-    return MYDB_OK;
+    int src = tb.emit();
+    return src != MYDB_OK ? src : sink_end_rows(ectx, "SELECT");
 }
 
 /* ======================================================================
  * exec_select — entry point
  * ====================================================================== */
 
-int exec_select(ExecContext *ectx, const SelectStatement *s,
-                char *out, size_t cap)
+int exec_select(ExecContext *ectx, const SelectStatement *s)
 {
     REQUIRE_LOGIN(ectx);
     REQUIRE_SCHEMA(ectx);
@@ -1503,14 +1535,13 @@ int exec_select(ExecContext *ectx, const SelectStatement *s,
      * join handler.  Single-table SELECT continues below.
      * ------------------------------------------------------------------ */
     if (!s->join_list.empty() || s->from_list.size() > 1)
-        return exec_join_select(ectx, s, out, cap);
+        return exec_join_select(ectx, s);
 
     /* Without GROUP BY: mixing aggregate and non-aggregate columns is
      * undefined (which non-aggregate value would appear in the result?).
      * With GROUP BY this mix is valid — non-agg cols must be in GROUP BY. */
     if (has_agg && has_col && s->group_by.empty()) {
-        snprintf(out, cap,
-                 "  Error: cannot mix aggregate and non-aggregate columns "
+        sink_errorf(ectx, MYDB_ERR, "cannot mix aggregate and non-aggregate columns "
                  "without GROUP BY");
         return MYDB_ERR;
     }
@@ -1518,8 +1549,7 @@ int exec_select(ExecContext *ectx, const SelectStatement *s,
     /* ORDER BY is not meaningful for scalar aggregates (one-row result).
      * With GROUP BY, ORDER BY applies to the grouped result — allowed. */
     if (has_agg && !s->order_by.empty() && s->group_by.empty()) {
-        snprintf(out, cap,
-                 "  Error: ORDER BY is not applicable to scalar aggregates");
+        sink_errorf(ectx, MYDB_ERR, "ORDER BY is not applicable to scalar aggregates");
         return MYDB_ERR;
     }
 
@@ -1528,7 +1558,7 @@ int exec_select(ExecContext *ectx, const SelectStatement *s,
      * ------------------------------------------------------------------ */
     int rc = engine_check_access(ectx->engine, ectx->conn_id, 0);
     if (rc != MYDB_OK) {
-        format_error(rc, out, cap, s->from_list[0].table_name.c_str());
+        sink_error_rc(ectx, rc, s->from_list[0].table_name.c_str());
         return rc;
     }
 
@@ -1536,7 +1566,7 @@ int exec_select(ExecContext *ectx, const SelectStatement *s,
         pm_find_relation_const(ectx->partition, s->from_list[0].table_name.c_str()));
     const RelationDef *rel = rel_guard.get();
     if (!rel) {
-        snprintf(out, cap, "  Error: table '%s' does not exist",
+        sink_errorf(ectx, MYDB_ERR_NOT_FOUND, "table '%s' does not exist",
                  s->from_list[0].table_name.c_str());
         return MYDB_ERR_NOT_FOUND;
     }
@@ -1552,8 +1582,7 @@ int exec_select(ExecContext *ectx, const SelectStatement *s,
         for (const auto &item : s->select_list) {
             if (item.kind == SelectItem::Kind::Column) {
                 if (resolve_col(rel, item.column) < 0) {
-                    snprintf(out, cap,
-                             "  Error: column '%s' does not exist in table '%s'",
+                    sink_errorf(ectx, MYDB_ERR, "column '%s' does not exist in table '%s'",
                              item.column.c_str(), s->from_list[0].table_name.c_str());
                     return MYDB_ERR;
                 }
@@ -1568,8 +1597,7 @@ int exec_select(ExecContext *ectx, const SelectStatement *s,
         const char *bad =
             validate_expr_cols(s->where_clause->root.get(), rel);
         if (bad) {
-            snprintf(out, cap,
-                     "ERROR: column '%s' does not exist in table '%s'",
+            sink_errorf(ectx, MYDB_ERR, "column '%s' does not exist in table '%s'",
                      bad, s->from_list[0].table_name.c_str());
             return MYDB_ERR;
         }
@@ -1582,7 +1610,7 @@ int exec_select(ExecContext *ectx, const SelectStatement *s,
     {
         const char *like_err = where_validate_likes(s->where_clause.get(), rel);
         if (like_err) {
-            snprintf(out, cap, "  Error: %s", like_err);
+            sink_errorf(ectx, MYDB_ERR, "%s", like_err);
             return MYDB_ERR;
         }
     }
@@ -1593,8 +1621,7 @@ int exec_select(ExecContext *ectx, const SelectStatement *s,
     if (!has_agg) {
         for (const auto &item : s->order_by) {
             if (resolve_col(rel, item.column) < 0) {
-                snprintf(out, cap,
-                         "ERROR: column '%s' does not exist in table '%s'",
+                sink_errorf(ectx, MYDB_ERR, "column '%s' does not exist in table '%s'",
                          item.column.c_str(), s->from_list[0].table_name.c_str());
                 return MYDB_ERR;
             }
@@ -1609,8 +1636,7 @@ int exec_select(ExecContext *ectx, const SelectStatement *s,
             if (item.kind != SelectItem::Kind::Aggregate) continue;
             if (item.column == "*") continue;   /* COUNT(*) — no column */
             if (resolve_col(rel, item.column) < 0) {
-                snprintf(out, cap,
-                         "ERROR: column '%s' does not exist in table '%s'",
+                sink_errorf(ectx, MYDB_ERR, "column '%s' does not exist in table '%s'",
                          item.column.c_str(), s->from_list[0].table_name.c_str());
                 return MYDB_ERR;
             }
@@ -1624,15 +1650,14 @@ int exec_select(ExecContext *ectx, const SelectStatement *s,
 
         /* SELECT * with GROUP BY is ambiguous — which columns form the key? */
         if (s->is_select_all) {
-            snprintf(out, cap, "  Error: SELECT * is not allowed with GROUP BY");
+            sink_errorf(ectx, MYDB_ERR, "SELECT * is not allowed with GROUP BY");
             return MYDB_ERR;
         }
 
         /* All GROUP BY columns must exist in the relation. */
         for (const auto &col_name : s->group_by) {
             if (resolve_col(rel, col_name) < 0) {
-                snprintf(out, cap,
-                         "ERROR: column '%s' does not exist in table '%s'",
+                sink_errorf(ectx, MYDB_ERR, "column '%s' does not exist in table '%s'",
                          col_name.c_str(), s->from_list[0].table_name.c_str());
                 return MYDB_ERR;
             }
@@ -1646,8 +1671,7 @@ int exec_select(ExecContext *ectx, const SelectStatement *s,
             for (const auto &gc : s->group_by)
                 if (gc == item.column) { in_grp = true; break; }
             if (!in_grp) {
-                snprintf(out, cap,
-                         "  Error: column '%s' must appear in GROUP BY or be "
+                sink_errorf(ectx, MYDB_ERR, "column '%s' must appear in GROUP BY or be "
                          "used in an aggregate function",
                          item.column.c_str());
                 return MYDB_ERR;
@@ -1658,14 +1682,13 @@ int exec_select(ExecContext *ectx, const SelectStatement *s,
         if (s->having) {
             const char *bad = validate_expr_cols(s->having.get(), rel);
             if (bad) {
-                snprintf(out, cap,
-                         "ERROR: column '%s' does not exist in table '%s'",
+                sink_errorf(ectx, MYDB_ERR, "column '%s' does not exist in table '%s'",
                          bad, s->from_list[0].table_name.c_str());
                 return MYDB_ERR;
             }
         }
 
-        return exec_group_by(ectx, s, rel, rel_rw, out, cap);
+        return exec_group_by(ectx, s, rel, rel_rw);
     }
 
     /* ------------------------------------------------------------------
@@ -1760,12 +1783,11 @@ int exec_select(ExecContext *ectx, const SelectStatement *s,
         }
         }
 
-        ResultBuf rb(out, cap);
-        TableBuilder tb;
-        tb.set_headers(make_select_header(rel, s));
-        tb.add_row(make_agg_row(rel, s, states, n));
-        tb.render(rb);
-        return MYDB_OK;
+        SinkTable tb(ectx);
+        tb.set_columns(make_select_columns(rel, s));
+        tb.add_row(make_agg_row(ectx, rel, s, states, n));
+        int src = tb.emit();
+        return src != MYDB_OK ? src : sink_end_rows(ectx, "SELECT");
     }
 
     /* ==================================================================
@@ -1848,11 +1870,10 @@ int exec_select(ExecContext *ectx, const SelectStatement *s,
                    : total;
 
     /* Build and render table. */
-    ResultBuf rb(out, cap);
-    TableBuilder tb;
-    tb.set_headers(make_select_header(rel, s));
+    SinkTable tb(ectx);
+    tb.set_columns(make_select_columns(rel, s));
     for (size_t i = start; i < end; i++)
-        tb.add_row(make_select_row(rel, &all_rows[i], s));
-    tb.render(rb);
-    return MYDB_OK;
+        tb.add_row(make_select_row(ectx, rel, &all_rows[i], s));
+    int src = tb.emit();
+    return src != MYDB_OK ? src : sink_end_rows(ectx, "SELECT");
 }
